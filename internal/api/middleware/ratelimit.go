@@ -23,6 +23,11 @@ type RateLimiter struct {
 	stopOnce    sync.Once
 }
 
+// maxRateLimitKeyLength bounds every rate-limit key so an oversized client-IP
+// value (spoofed header or malformed RemoteAddr) cannot seed an unbounded map
+// key. Real IPv4/IPv6 addresses are far shorter than this bound.
+const maxRateLimitKeyLength = 256
+
 // NewRateLimiter creates a new RateLimiter with the given limit and window.
 // limit: maximum number of requests allowed per IP within the window
 // window: the time duration for the sliding window
@@ -43,6 +48,7 @@ func (rl *RateLimiter) Check(remoteAddr string) error {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 
+	remoteAddr = boundedRateLimitKey(remoteAddr)
 	now := time.Now()
 	requests := rl.requests[remoteAddr]
 
@@ -124,6 +130,16 @@ func (rl *RateLimiter) StrictMiddleware(next http.Handler) http.Handler {
 
 func (rl *RateLimiter) getIP(r *http.Request) string {
 	return common.GetClientIP(r)
+}
+
+// boundedRateLimitKey caps the key material stored for a client. Keys longer
+// than the bound are truncated; an attacker cannot control RemoteAddr, and
+// spoofable headers are stripped before the security-sensitive limiters run.
+func boundedRateLimitKey(key string) string {
+	if len(key) > maxRateLimitKeyLength {
+		return key[:maxRateLimitKeyLength]
+	}
+	return key
 }
 
 func (rl *RateLimiter) startCleanup() {

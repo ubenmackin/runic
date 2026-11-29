@@ -373,6 +373,24 @@ func (s *PeerStore) DeletePeer(ctx context.Context, id int) error {
 		if _, err := tx.ExecContext(ctx, "DELETE FROM pending_bundle_previews WHERE peer_id = ?", id); err != nil {
 			return fmt.Errorf("cleanup pending_bundle_previews: %w", err)
 		}
+		var agentToken sql.NullString
+		if err := tx.QueryRowContext(ctx, "SELECT agent_token FROM peers WHERE id = ?", id).Scan(&agentToken); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return sql.ErrNoRows
+			}
+			return fmt.Errorf("fetch peer agent token for revocation: %w", err)
+		}
+		// A deleted peer's agent JWT must not survive the row: revoke its jti
+		// in the same transaction so a peer later re-created with the same
+		// hostname cannot be taken over by the previous generation's token.
+		agentJTI, agentExpiry := extractSupersededAgentJTI(agentToken, "")
+		if agentJTI != "" {
+			if _, err := tx.ExecContext(ctx,
+				`INSERT OR IGNORE INTO revoked_tokens (unique_id, expires_at, token_type) VALUES (?, ?, 'agent')`,
+				agentJTI, agentExpiry.UTC().Format(time.RFC3339)); err != nil {
+				return fmt.Errorf("revoke deleted peer agent token: %w", err)
+			}
+		}
 		result, err := tx.ExecContext(ctx, "DELETE FROM peers WHERE id = ?", id)
 		if err != nil {
 			return fmt.Errorf("delete peer: %w", err)
@@ -814,12 +832,22 @@ func (s *PeerStore) GetPeerIDAndLastRotatedAt(ctx context.Context, hostname stri
 	return peerID, lastRotatedAt, nil
 }
 
-func (s *PeerStore) ConfirmRotation(ctx context.Context, hostname string) error {
-	_, err := s.db.ExecContext(ctx,
-		"UPDATE peers SET hmac_key_last_rotated_at = CURRENT_TIMESTAMP WHERE hostname = ?",
-		hostname)
+// ConfirmRotation completes a pending rotation and consumes its token in one
+// statement so the retrieved key cannot be downloaded again after the agent
+// confirms. It returns sql.ErrNoRows when no live rotation matches the token.
+func (s *PeerStore) ConfirmRotation(ctx context.Context, hostname, rotationToken string) error {
+	result, err := s.db.ExecContext(ctx,
+		"UPDATE peers SET hmac_key_last_rotated_at = CURRENT_TIMESTAMP, hmac_key_rotation_token = NULL WHERE hostname = ? AND hmac_key_rotation_token = ?",
+		hostname, rotationToken)
 	if err != nil {
 		return fmt.Errorf("confirm rotation: %w", err)
+	}
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("confirm rotation rows affected: %w", err)
+	}
+	if rowsAffected == 0 {
+		return sql.ErrNoRows
 	}
 	return nil
 }

@@ -203,6 +203,79 @@ func TestAgentAuthMiddlewareRejectsManualPeer(t *testing.T) {
 	}
 }
 
+// TestAgentStreamStillValidClosesOnRevocationAndDeletion proves an agent SSE
+// stream's credential is revalidated after the handshake: revoking the token's
+// jti or deleting the peer makes an already-connected stream invalid.
+func TestAgentStreamStillValidClosesOnRevocationAndDeletion(t *testing.T) {
+	db, cleanup := testutil.SetupTestDBWithSecret(t)
+	defer cleanup()
+
+	if _, err := db.Exec(`INSERT INTO peers (hostname, ip_address, agent_key, hmac_key) VALUES (?, ?, ?, ?)`,
+		"stream-agent", "10.0.0.9", "agent-key-stream", "hmac-key-stream"); err != nil {
+		t.Fatalf("insert peer: %v", err)
+	}
+
+	handler := newAgentTestHandler(db)
+	authenticate := func(token string) context.Context {
+		t.Helper()
+		var streamCtx context.Context
+		req := httptest.NewRequest("GET", "/api/v1/agent/events/host-stream-agent", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		w := httptest.NewRecorder()
+		handler.AgentAuthMiddleware(func(w http.ResponseWriter, r *http.Request) {
+			streamCtx = r.Context()
+			w.WriteHeader(http.StatusOK)
+		}).ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("agent auth: expected status %d, got %d: %s", http.StatusOK, w.Code, w.Body.String())
+		}
+		if streamCtx == nil {
+			t.Fatal("agent auth did not populate request context")
+		}
+		return streamCtx
+	}
+
+	token := generateValidAgentToken(t, db, "stream-agent")
+	streamCtx := authenticate(token)
+	if !handler.agentStreamStillValid(streamCtx) {
+		t.Fatal("expected a fresh agent stream credential to be valid")
+	}
+
+	parsed, err := jwt.Parse(token, func(t *jwt.Token) (interface{}, error) {
+		return []byte(testutil.TestAgentJWTSecret), nil
+	})
+	if err != nil || !parsed.Valid {
+		t.Fatalf("parse agent token: %v", err)
+	}
+	claims, ok := parsed.Claims.(jwt.MapClaims)
+	if !ok {
+		t.Fatal("unexpected agent claims type")
+	}
+	jti, _ := claims["jti"].(string)
+	exp, _ := claims["exp"].(float64)
+	if jti == "" {
+		t.Fatal("agent token missing jti")
+	}
+	if err := handler.TokenStore.RevokeToken(context.Background(), jti, time.Unix(int64(exp), 0), "agent"); err != nil {
+		t.Fatalf("revoke agent token: %v", err)
+	}
+	if handler.agentStreamStillValid(streamCtx) {
+		t.Fatal("expected the stream credential to be invalid after revocation")
+	}
+
+	// A fresh token is valid until the peer row disappears.
+	freshCtx := authenticate(generateValidAgentToken(t, db, "stream-agent"))
+	if !handler.agentStreamStillValid(freshCtx) {
+		t.Fatal("expected a fresh agent stream credential to be valid")
+	}
+	if _, err := db.Exec("DELETE FROM peers WHERE hostname = ?", "stream-agent"); err != nil {
+		t.Fatalf("delete peer: %v", err)
+	}
+	if handler.agentStreamStillValid(freshCtx) {
+		t.Fatal("expected the stream credential to be invalid after peer deletion")
+	}
+}
+
 // TestRegisterAgentRejectsManualPeerReRegistration verifies every
 // re-registration proof path is rejected for is_manual=1 peers without
 // rotating or disclosing their stored credentials.
@@ -800,6 +873,106 @@ func TestReRegistrationRevokesOldJTI(t *testing.T) {
 	}
 	if count != 0 {
 		t.Errorf("new jti must not be revoked, got count=%d", count)
+	}
+}
+
+// TestDeletedPeerTokenCannotTakeOverRecreatedPeer verifies a deleted peer's
+// agent JWT cannot authenticate or re-register after a peer with the same
+// hostname is re-created. DeletePeer revokes the jti, and agent auth plus the
+// bearer re-registration proof additionally bind the presented token to the
+// live peer row so an unrevoked stale token is still rejected.
+func TestDeletedPeerTokenCannotTakeOverRecreatedPeer(t *testing.T) {
+	db, cleanup := testutil.SetupTestDBWithSecret(t)
+	defer cleanup()
+	handler := newAgentTestHandler(db)
+
+	const hostname = "recreated-host"
+
+	oldToken := generateValidAgentToken(t, db, hostname)
+	res, err := db.Exec(`INSERT INTO peers (hostname, ip_address, agent_key, agent_token, hmac_key, status) VALUES (?, ?, ?, ?, ?, ?)`,
+		hostname, "10.0.0.20", "agent-key-old", oldToken, "hmac-old", "offline")
+	if err != nil {
+		t.Fatalf("insert original peer: %v", err)
+	}
+	peerID, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("original peer id: %v", err)
+	}
+
+	if err := handler.PeerStore.DeletePeer(context.Background(), int(peerID)); err != nil {
+		t.Fatalf("delete peer: %v", err)
+	}
+
+	parser := jwt.NewParser(jwt.WithoutClaimsValidation())
+	parsed, _, err := parser.ParseUnverified(oldToken, jwt.MapClaims{})
+	if err != nil {
+		t.Fatalf("parse deleted peer token: %v", err)
+	}
+	oldJTI, _ := parsed.Claims.(jwt.MapClaims)["jti"].(string)
+	if oldJTI == "" {
+		t.Fatal("deleted peer token missing jti")
+	}
+	var revoked int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM revoked_tokens WHERE unique_id = ?`, oldJTI).Scan(&revoked); err != nil {
+		t.Fatalf("query revoked_tokens: %v", err)
+	}
+	if revoked != 1 {
+		t.Fatalf("deleted peer jti revocation count = %d, want 1", revoked)
+	}
+
+	newToken := generateValidAgentToken(t, db, hostname)
+	// Re-create the peer with no stored token first so the deleted token is
+	// rejected by the revocation list alone, then install the replacement
+	// token to prove the live-row binding rejects it too.
+	if _, err := db.Exec(`INSERT INTO peers (hostname, ip_address, agent_key, hmac_key, status) VALUES (?, ?, ?, ?, ?)`,
+		hostname, "10.0.0.21", "agent-key-new", "hmac-new", "offline"); err != nil {
+		t.Fatalf("insert replacement peer: %v", err)
+	}
+
+	callAuth := func(token string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/agent/heartbeat", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		w := httptest.NewRecorder()
+		handler.AgentAuthMiddleware(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}).ServeHTTP(w, req)
+		return w
+	}
+
+	if w := callAuth(oldToken); w.Code != http.StatusUnauthorized {
+		t.Fatalf("revoked deleted-peer token authenticated against re-created peer: status %d: %s", w.Code, w.Body.String())
+	}
+
+	if _, err := db.Exec(`UPDATE peers SET agent_token = ? WHERE hostname = ?`, newToken, hostname); err != nil {
+		t.Fatalf("store replacement agent token: %v", err)
+	}
+	if w := callAuth(newToken); w.Code != http.StatusOK {
+		t.Fatalf("replacement peer token rejected: status %d: %s", w.Code, w.Body.String())
+	}
+
+	// Drop the revocation entry to prove the live-row binding independently
+	// rejects a stale token that was never revoked (for example a token from
+	// a database that predates deletion-time revocation).
+	if _, err := db.Exec(`DELETE FROM revoked_tokens WHERE unique_id = ?`, oldJTI); err != nil {
+		t.Fatalf("clear revocation entry: %v", err)
+	}
+	if w := callAuth(oldToken); w.Code != http.StatusUnauthorized {
+		t.Fatalf("unrevoked stale token authenticated against re-created peer: status %d: %s", w.Code, w.Body.String())
+	}
+
+	w := doRegisterRequest(t, handler, fmt.Sprintf(`{"hostname": %q}`, hostname),
+		map[string]string{"Authorization": "Bearer " + oldToken})
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("deleted peer token re-registered replacement peer: status %d: %s", w.Code, w.Body.String())
+	}
+
+	var storedToken string
+	if err := db.QueryRow(`SELECT agent_token FROM peers WHERE hostname = ?`, hostname).Scan(&storedToken); err != nil {
+		t.Fatalf("query stored agent token: %v", err)
+	}
+	if storedToken != newToken {
+		t.Error("rejected stale re-registration changed the replacement peer's agent token")
 	}
 }
 
@@ -1740,6 +1913,29 @@ func TestSubmitLogs(t *testing.T) {
 				}
 				if int(resp["skipped"].(float64)) != 0 {
 					t.Errorf("expected skipped=0, got %v", resp["skipped"])
+				}
+			},
+		},
+		{
+			name: "far-future timestamp is skipped",
+			setup: func(t *testing.T, db *sql.DB) {
+				db.Exec(`INSERT INTO peers (hostname, ip_address, agent_key, hmac_key) VALUES (?, ?, ?, ?)`,
+					"test-agent", "10.0.0.1", "agent-key-test", "test-hmac")
+			},
+			reqBody: `{"events": [
+				{"timestamp": "9999-12-31T23:59:59Z", "direction": "IN", "src_ip": "192.168.1.1", "dst_ip": "10.0.0.1", "protocol": "tcp", "action": "ACCEPT", "src_port": 12345, "dst_port": 22}
+			]}`,
+			wantCode: http.StatusOK,
+			checkResp: func(t *testing.T, w *httptest.ResponseRecorder) {
+				var resp map[string]interface{}
+				if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+					t.Fatalf("failed to decode response: %v", err)
+				}
+				if int(resp["accepted"].(float64)) != 0 {
+					t.Errorf("expected accepted=0, got %v", resp["accepted"])
+				}
+				if int(resp["skipped"].(float64)) != 1 {
+					t.Errorf("expected skipped=1, got %v", resp["skipped"])
 				}
 			},
 		},

@@ -6,6 +6,9 @@ import (
 	"errors"
 	"os"
 	"testing"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
 
 	"runic/internal/db"
 
@@ -539,5 +542,78 @@ func TestUpdatePeerReRegistrationRejectsManualPeer(t *testing.T) {
 	}
 	if storedToken != "old-token" {
 		t.Errorf("manual peer agent_token = %q, want unchanged old-token", storedToken)
+	}
+}
+
+// TestDeletePeer_RevokesAgentTokenJTI verifies DeletePeer revokes the stored
+// agent JWT's jti in the same transaction so a deleted peer's token cannot
+// authenticate or re-register against a peer later created with the same
+// hostname.
+func TestDeletePeer_RevokesAgentTokenJTI(t *testing.T) {
+	store, cleanup := setupTestDB(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	token := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"sub":  "host-deleted-peer",
+		"type": "agent",
+		"jti":  "deleted-peer-jti",
+		"iat":  now.Unix(),
+		"exp":  now.Add(72 * time.Hour).Unix(),
+	})
+	signed, err := token.SignedString([]byte("test-agent-secret"))
+	if err != nil {
+		t.Fatalf("sign agent token: %v", err)
+	}
+
+	res, err := store.db.ExecContext(ctx,
+		`INSERT INTO peers (hostname, ip_address, agent_key, agent_token, hmac_key, status) VALUES (?, ?, ?, ?, ?, 'offline')`,
+		"deleted-peer", "10.0.0.1", "agent-key-1", signed, "hmac-key-1")
+	if err != nil {
+		t.Fatalf("insert peer: %v", err)
+	}
+	peerID, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("peer id: %v", err)
+	}
+
+	if err := store.DeletePeer(ctx, int(peerID)); err != nil {
+		t.Fatalf("DeletePeer: %v", err)
+	}
+
+	var count int
+	if err := store.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM revoked_tokens WHERE unique_id = ?`, "deleted-peer-jti").Scan(&count); err != nil {
+		t.Fatalf("query revoked_tokens: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("revoked_tokens rows for deleted peer jti = %d, want 1", count)
+	}
+
+	var tokenType, expiresAt string
+	row := store.db.QueryRowContext(ctx,
+		`SELECT token_type, expires_at FROM revoked_tokens WHERE unique_id = ?`, "deleted-peer-jti")
+	if err := row.Scan(&tokenType, &expiresAt); err != nil {
+		t.Fatalf("query revocation entry: %v", err)
+	}
+	if tokenType != "agent" {
+		t.Errorf("revoked token_type = %q, want agent", tokenType)
+	}
+	exp, err := time.Parse(time.RFC3339, expiresAt)
+	if err != nil {
+		t.Fatalf("parse revocation expires_at %q: %v", expiresAt, err)
+	}
+	if !exp.After(time.Now()) {
+		t.Errorf("revocation expires_at = %s, want in the future", expiresAt)
+	}
+
+	if err := store.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM peers WHERE id = ?`, peerID).Scan(&count); err != nil {
+		t.Fatalf("query peers: %v", err)
+	}
+	if count != 0 {
+		t.Error("peer row still exists after delete")
 	}
 }

@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"database/sql"
+	"encoding/hex"
 	"encoding/pem"
 	"errors"
 	"flag"
@@ -21,6 +23,7 @@ import (
 
 	"runic/internal/alerts"
 	"runic/internal/api"
+	authhandlers "runic/internal/api/auth"
 	"runic/internal/auth"
 	"runic/internal/common/constants"
 	runiclog "runic/internal/common/log"
@@ -147,6 +150,49 @@ func initializeAuth(ctx context.Context, database *sql.DB, settings *store.Setti
 	return nil
 }
 
+// setupSecretEnvVar overrides the generated one-time secret required to
+// complete first-run setup. Supplying the secret here keeps it out of the
+// server journal.
+const setupSecretEnvVar = "RUNIC_SETUP_SECRET"
+
+// resolveSetupSecret returns the out-of-band secret required to create the
+// first administrator. An explicit environment value wins; otherwise a fresh
+// random one-time secret is generated for this boot.
+func resolveSetupSecret() (string, error) {
+	if secret := strings.TrimSpace(os.Getenv(setupSecretEnvVar)); secret != "" {
+		return secret, nil
+	}
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", fmt.Errorf("generate first-run setup secret: %w", err)
+	}
+	return hex.EncodeToString(buf), nil
+}
+
+// initializeSetupSecret publishes the first-run setup secret only while no
+// users exist. A same-host reverse proxy also connects from loopback, so the
+// bootstrap route requires this secret as proof that the caller can read the
+// server journal. Existing instances return no secret and log nothing.
+func initializeSetupSecret(ctx context.Context, users *store.UserStore) (string, error) {
+	count, err := users.CountUsers(ctx)
+	if err != nil {
+		return "", fmt.Errorf("check first-run setup state: %w", err)
+	}
+	if count > 0 {
+		return "", nil
+	}
+	secret, err := resolveSetupSecret()
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(os.Getenv(setupSecretEnvVar)) != "" {
+		runiclog.Info("First-run setup secret loaded from " + setupSecretEnvVar)
+	} else {
+		runiclog.Warn("First-run setup secret generated; complete setup from loopback with this value in the "+authhandlers.SetupSecretHeader+" header", "setup_secret", secret)
+	}
+	return secret, nil
+}
+
 func main() {
 	versionFlag := flag.Bool("version", false, "Print version and exit")
 	certFlag := flag.String("cert", "", "TLS certificate file path")
@@ -257,6 +303,16 @@ func main() {
 	groupStore := store.NewGroupStore(database)
 	alertStore := store.NewAlertStore(database)
 	userStore := store.NewUserStore(database)
+
+	// While the users table is empty, publish the one-time secret that the
+	// setup endpoint requires in addition to a loopback TCP peer. The loopback
+	// check alone cannot distinguish a local operator from a same-host reverse
+	// proxy.
+	setupSecret, err := initializeSetupSecret(context.Background(), userStore)
+	if err != nil {
+		runiclog.Fatal("Failed to initialize first-run setup secret", "error", err)
+	}
+
 	compiler := engine.NewCompiler(database, peerStore.GetPeerHostname, groupStore.GetActiveGroupNameByID)
 	compiler.SetBeginner(database)
 
@@ -325,6 +381,7 @@ func main() {
 	// Public routes are now registered in internal/api/api.go
 
 	apiInstance := api.NewAPI(database, compiler, logsDB, logsDBPath, alertService, encryptor)
+	apiInstance.Auth.SetupSecret = setupSecret
 	apiInstance.RegisterRoutes(r, downloadsDir)
 
 	// Start background lifecycle goroutines (workers, log hub, cleanup)

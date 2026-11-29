@@ -176,4 +176,6 @@ jobs:
       - name: Run golangci-lint
         uses: golangci/golangci-lint-action@v7
         with:
-          version: v2.11.4
+          # v2.13.0 is the first golangci-lint release built with Go 1.27; older
+          # binaries reject modules whose go directive targets 1.27.
+          version: v2.13.2

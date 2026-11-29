@@ -676,8 +676,14 @@ className={`px-4 py-2 text-sm font-medium rounded-none transition-colors ${
                 </div>
               </div>
               <p className="text-xs text-gray-500 dark:text-amber-muted">
-                Use this token with install-agent.sh: <code className="bg-gray-100 dark:bg-charcoal-darkest px-1 rounded">./install-agent.sh &lt;url&gt; &lt;token&gt;</code>
+                The installer never accepts the token as an argument. Export it for the install run:
               </p>
+              <pre className="p-3 bg-gray-100 dark:bg-charcoal-darkest rounded-none text-xs text-gray-700 dark:text-amber-primary overflow-x-auto">
+                <code>{`read -rs RUNIC_REGISTRATION_TOKEN
+export RUNIC_REGISTRATION_TOKEN
+sudo -E ./install-agent.sh <url>
+unset RUNIC_REGISTRATION_TOKEN`}</code>
+              </pre>
             </div>
             <div className="mt-6">
               <button

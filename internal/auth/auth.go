@@ -37,6 +37,14 @@ const (
 	ctxKeyUsername contextKey = iota
 	ctxKeyUniqueID
 	ctxKeyRole
+	// ctxKeyTokenVersion and ctxKeyUserID carry the session epoch and the
+	// immutable users.id of an authenticated JWT so long-lived streams can
+	// re-check identity without re-parsing a token.
+	ctxKeyTokenVersion
+	ctxKeyUserID
+	// ctxKeyAuthToken carries the raw credential that authenticated the
+	// request. It is used only for stream revalidation and never logged.
+	ctxKeyAuthToken
 )
 
 var (
@@ -67,10 +75,11 @@ var (
 	patStore      patTokenStore
 	patUserLookup patUserStore
 
-	// sessionUserLookup resolves the live user record (including TokenVersion)
-	// for user JWT session checks. It is nil until wired via
-	// SetSessionUserStore; tokens that carry a token version fail closed while
-	// it is nil because their revocation status cannot be verified.
+	// sessionUserLookup resolves the live user record (including the immutable
+	// id, role, and TokenVersion) for user JWT session checks. It is nil until
+	// wired via SetSessionUserStore; tokens that carry a non-zero token version
+	// fail closed while it is nil because their identity, session epoch, and
+	// role cannot be verified.
 	sessionUserLookup sessionUserStore
 )
 
@@ -90,7 +99,7 @@ type patUserStore interface {
 }
 
 // sessionUserStore is the subset of *store.UserStore used to resolve the live
-// per-user token version for session revocation checks.
+// per-user identity, role, and token version for session authorization checks.
 type sessionUserStore interface {
 	GetUserByUsername(ctx context.Context, username string) (models.UserRow, error)
 }
@@ -210,10 +219,10 @@ func SetPATUserStore(s patUserStore) {
 	authStoresMu.Unlock()
 }
 
-// SetSessionUserStore sets the store used to resolve the live user token
-// version on each authenticated request. Until set, tokens that carry a
+// SetSessionUserStore sets the store used to resolve the live user role and
+// token version on each authenticated request. Until set, tokens that carry a
 // non-zero token version are rejected (fail closed) because their session
-// epoch cannot be verified.
+// epoch and role cannot be verified.
 func SetSessionUserStore(s sessionUserStore) {
 	authStoresMu.Lock()
 	sessionUserLookup = s
@@ -242,7 +251,13 @@ func CachePATRevocation(tokenID int64) {
 // from the database, and records last use on a best-effort basis.
 // The raw token is never logged. Returns username, role, uniqueID, ok.
 func authenticatePAT(r *http.Request) (string, string, string, bool) {
-	raw := ExtractBearerToken(r.Header.Get("Authorization"))
+	return authenticatePATContext(r.Context(), ExtractBearerToken(r.Header.Get("Authorization")))
+}
+
+// authenticatePATContext is the PAT authentication core. It accepts the raw
+// token directly so long-lived streams can revalidate a credential after the
+// originating HTTP handler (and its request context) has returned.
+func authenticatePATContext(ctx context.Context, raw string) (string, string, string, bool) {
 	if raw == "" || !strings.HasPrefix(raw, patTokenPrefix) {
 		return "", "", "", false
 	}
@@ -257,7 +272,7 @@ func authenticatePAT(r *http.Request) (string, string, string, bool) {
 	sum := sha256.Sum256([]byte(raw))
 	tokenHash := hex.EncodeToString(sum[:])
 
-	ctx, cancel := context.WithTimeout(r.Context(), constants.RevocationCheckTimeout)
+	ctx, cancel := context.WithTimeout(ctx, constants.RevocationCheckTimeout)
 	defer cancel()
 
 	tok, err := storeSnap.LookupByHash(ctx, tokenHash)
@@ -282,6 +297,14 @@ func authenticatePAT(r *http.Request) (string, string, string, bool) {
 	// Live role load so role changes apply to existing PATs immediately.
 	user, err := lookupSnap.GetUserByID(ctx, tok.UserID)
 	if err != nil {
+		return "", "", "", false
+	}
+	// Bind the credential to the user's live session epoch: a password change
+	// bumps users.token_version, which must revoke every PAT minted under the
+	// previous epoch. LookupByHash already enforces this join in SQL; the check
+	// here is defense in depth and documents the binding.
+	if tok.TokenVersion != user.TokenVersion {
+		log.WarnContext(ctx, "PAT authentication rejected for stale session epoch")
 		return "", "", "", false
 	}
 	if user.Role != "admin" && user.Role != "editor" && user.Role != "viewer" {
@@ -314,6 +337,15 @@ func AuthenticatePATToken(r *http.Request, rawToken string) (string, string, str
 	cloned := r.Clone(r.Context())
 	cloned.Header.Set("Authorization", "Bearer "+rawToken)
 	return authenticatePAT(cloned)
+}
+
+// RevalidatePATToken re-checks a raw PAT on a caller-supplied context. It is
+// used by long-lived streams, whose original request context is already
+// canceled, to close the stream when the token is revoked, the user is
+// deleted, or the user's session epoch changes (for example after a password
+// change). The raw token is never logged.
+func RevalidatePATToken(ctx context.Context, rawToken string) (string, string, string, bool) {
+	return authenticatePATContext(ctx, rawToken)
 }
 
 // InitJwtKey initializes the JWT key from the persisted jwt_secret. Must be
@@ -354,6 +386,13 @@ type Claims struct {
 	UniqueID  string `json:"unique_id"`
 	Role      string `json:"role"`
 	TokenType string `json:"token_type"`
+	// UserID is the immutable users.id the token was minted for. The
+	// middleware and refresh handler resolve the live row and reject the token
+	// unless it carries a positive id equal to the live row's id, so deleting
+	// an account and re-creating the same username cannot revive its sessions.
+	// A zero value means the token was minted before identity binding; such a
+	// token is rejected whenever it also carries a token version.
+	UserID int `json:"user_id,omitempty"`
 	// TokenVersion is the user's token_version at mint time. A zero value
 	// means the token predates session versioning (legacy) and is honored
 	// only until it expires; any non-zero value is checked against the live
@@ -363,18 +402,22 @@ type Claims struct {
 }
 
 // GenerateToken mints a legacy (version-less) token. New user sessions must be
-// minted with GenerateTokenWithVersion so they participate in session
+// minted with GenerateTokenWithIdentity so they participate in session
 // revocation; this wrapper exists for callers that only need a structurally
 // valid JWT (tests, short-lived internal probes).
 func GenerateToken(username string, role string, tokenType string, duration time.Duration) (string, error) {
-	return GenerateTokenWithVersion(username, role, tokenType, 0, duration)
+	return generateToken(username, role, tokenType, 0, 0, duration)
 }
 
-// GenerateTokenWithVersion mints a token bound to the user's current
-// token_version. The auth middleware and refresh handler compare the embedded
-// version with the live user row, so bumping the version (password change) or
-// removing the row (deletion) invalidates every outstanding token.
-func GenerateTokenWithVersion(username string, role string, tokenType string, tokenVersion int, duration time.Duration) (string, error) {
+// GenerateTokenWithIdentity mints a token bound to both the user's immutable
+// users.id and current token_version. Session validation requires the live row
+// to match both, so deleting an account and re-creating the same username
+// cannot revive outstanding access or refresh tokens.
+func GenerateTokenWithIdentity(username string, role string, tokenType string, userID int, tokenVersion int, duration time.Duration) (string, error) {
+	return generateToken(username, role, tokenType, userID, tokenVersion, duration)
+}
+
+func generateToken(username string, role string, tokenType string, userID int, tokenVersion int, duration time.Duration) (string, error) {
 	now := time.Now()
 	expirationTime := now.Add(duration)
 
@@ -389,6 +432,7 @@ func GenerateTokenWithVersion(username string, role string, tokenType string, to
 		UniqueID:     uniqueID,
 		Role:         role,
 		TokenType:    tokenType,
+		UserID:       userID,
 		TokenVersion: tokenVersion,
 		RegisteredClaims: jwt.RegisteredClaims{
 			ExpiresAt: jwt.NewNumericDate(expirationTime),
@@ -408,49 +452,61 @@ func GenerateTokenWithVersion(username string, role string, tokenType string, to
 // the previous key so that tokens signed before the rotation remain valid
 // for verification during the overlapping rotation window.
 // Both the new key and the old key are persisted to the database via the
-// settings store so they survive a restart. Callers that must invalidate
-// issued tokens immediately (operator key replacement) call ClearJwtPrevKey
-// after a successful rotation.
+// settings store so they survive a restart. Persistence happens before the
+// in-memory keys change: a failed write must leave the running process using
+// the same keys that are stored, otherwise a restart would silently switch
+// back to the persisted pair. Callers that must invalidate issued tokens
+// immediately (operator key replacement) call ClearJwtPrevKey after a
+// successful rotation.
 func RotateJwtKey(ctx context.Context, newKey []byte) error {
-	JwtKeyMu.Lock()
-	oldKey := JwtKey
-	JwtPrevKey = oldKey
-	JwtKey = newKey
-	JwtKeyMu.Unlock()
-
 	authStoresMu.RLock()
 	ss := settingsStore
 	authStoresMu.RUnlock()
+
+	JwtKeyMu.RLock()
+	oldKey := JwtKey
+	JwtKeyMu.RUnlock()
+
 	if ss != nil {
-		if err := ss.SetSystemConfig(ctx, "jwt_secret", string(newKey)); err != nil {
-			return fmt.Errorf("failed to persist new JWT key: %w", err)
-		}
+		// Persist the rotation-window key first: pre-rotation tokens must keep
+		// verifying if the process restarts between the two writes, and a
+		// failure here leaves the current persisted key untouched.
 		if oldKey != nil {
 			if err := ss.SetSystemConfig(ctx, "jwt_prev_secret", string(oldKey)); err != nil {
 				return fmt.Errorf("failed to persist previous JWT key: %w", err)
 			}
 		}
+		if err := ss.SetSystemConfig(ctx, "jwt_secret", string(newKey)); err != nil {
+			return fmt.Errorf("failed to persist new JWT key: %w", err)
+		}
 	}
+
+	JwtKeyMu.Lock()
+	JwtPrevKey = oldKey
+	JwtKey = newKey
+	JwtKeyMu.Unlock()
 	return nil
 }
 
 // ClearJwtPrevKey removes the previous signing key from memory and from the
 // database so tokens signed before an operator-initiated key replacement are
 // rejected immediately instead of being accepted through the rotation window.
+// The database row is deleted first: clearing memory before a failed delete
+// would make the running process reject tokens that the persisted key still
+// validates after a restart.
 func ClearJwtPrevKey(ctx context.Context) error {
-	JwtKeyMu.Lock()
-	JwtPrevKey = nil
-	JwtKeyMu.Unlock()
-
 	authStoresMu.RLock()
 	ss := settingsStore
 	authStoresMu.RUnlock()
-	if ss == nil {
-		return nil
+	if ss != nil {
+		if err := ss.DeleteSystemConfig(ctx, "jwt_prev_secret"); err != nil {
+			return fmt.Errorf("failed to delete previous JWT key: %w", err)
+		}
 	}
-	if err := ss.DeleteSystemConfig(ctx, "jwt_prev_secret"); err != nil {
-		return fmt.Errorf("failed to delete previous JWT key: %w", err)
-	}
+
+	JwtKeyMu.Lock()
+	JwtPrevKey = nil
+	JwtKeyMu.Unlock()
 	return nil
 }
 
@@ -607,14 +663,18 @@ func Middleware(next http.Handler) http.Handler {
 				writeUnauthorizedJSON(w, "Unauthorized: token revoked")
 				return
 			}
-			if !sessionVersionValid(revCtx, claims) {
+			role, ok := sessionVersionValid(revCtx, claims)
+			if !ok {
 				writeUnauthorizedJSON(w, "Unauthorized: session invalid")
 				return
 			}
 
 			ctx := context.WithValue(r.Context(), ctxKeyUsername, claims.Username)
 			ctx = context.WithValue(ctx, ctxKeyUniqueID, claims.UniqueID)
-			ctx = context.WithValue(ctx, ctxKeyRole, claims.Role)
+			ctx = context.WithValue(ctx, ctxKeyRole, role)
+			ctx = context.WithValue(ctx, ctxKeyTokenVersion, claims.TokenVersion)
+			ctx = context.WithValue(ctx, ctxKeyUserID, claims.UserID)
+			ctx = context.WithValue(ctx, ctxKeyAuthToken, tokenStr)
 			next.ServeHTTP(w, r.WithContext(ctx))
 			return
 		}
@@ -626,6 +686,9 @@ func Middleware(next http.Handler) http.Handler {
 			ctx := context.WithValue(r.Context(), ctxKeyUsername, username)
 			ctx = context.WithValue(ctx, ctxKeyUniqueID, uniqueID)
 			ctx = context.WithValue(ctx, ctxKeyRole, role)
+			// Record the credential that actually authenticated the request,
+			// not a stale cookie value that happened to be present.
+			ctx = context.WithValue(ctx, ctxKeyAuthToken, ExtractBearerToken(r.Header.Get("Authorization")))
 			next.ServeHTTP(w, r.WithContext(ctx))
 			return
 		}
@@ -640,28 +703,109 @@ func Middleware(next http.Handler) http.Handler {
 }
 
 // sessionVersionValid reports whether a validated JWT is still bound to the
-// live user's token version. Version-less tokens (claims.TokenVersion == 0)
-// predate session versioning and are accepted for backwards compatibility
-// until they expire; they can never be refreshed, because the refresh handler
-// requires an exact version match. Versioned tokens fail closed when the user
-// lookup store is unwired, the user no longer exists (deleted account), or the
-// stored version differs (password changed).
-func sessionVersionValid(ctx context.Context, claims *Claims) bool {
+// live user's immutable identity and token version and, when it is, returns
+// the role the request must be authorized with. Versioned tokens resolve the
+// live role, identity, and token version from the user row on every request so
+// a demotion or promotion applies on the next request instead of waiting for
+// the access token to expire. A token whose user_id is not positive or differs
+// from the live row's id is rejected, so a deleted account's tokens cannot be
+// revived when the same username is re-created. Version-less tokens
+// (claims.TokenVersion == 0) predate session versioning and are honored with
+// their embedded role until they expire; they can never be refreshed, because
+// the refresh handler requires an exact version and identity match. Versioned
+// tokens fail closed when the user lookup store is unwired, the user no longer
+// exists, the stored version differs (password changed), or the identity does
+// not match.
+func sessionVersionValid(ctx context.Context, claims *Claims) (string, bool) {
 	if claims.TokenVersion == 0 {
-		return true
+		return claims.Role, true
 	}
 	authStoresMu.RLock()
 	us := sessionUserLookup
 	authStoresMu.RUnlock()
 	if us == nil {
 		log.WarnContext(ctx, "session token version cannot be verified: user store not wired")
-		return false
+		return "", false
 	}
 	user, err := us.GetUserByUsername(ctx, claims.Username)
 	if err != nil {
+		return "", false
+	}
+	if user.TokenVersion != claims.TokenVersion {
+		return "", false
+	}
+	// Every versioned token must carry the immutable row identity; zero means
+	// the token predates identity binding and is rejected.
+	if claims.UserID <= 0 || claims.UserID != user.ID {
+		return "", false
+	}
+	return user.Role, true
+}
+
+// RevalidateSession re-checks a previously validated access-token claims set
+// against its own expiry, the revocation store, and the live user row. It is
+// the revalidation primitive for long-lived streams (WebSocket and SSE): a
+// stream connected while a session was valid must close when the token is
+// revoked (logout), the user is deleted, the token version changes (password
+// change), or the role changes. Returns the live role and whether the session
+// is still valid. Version-less legacy tokens resolve the live role so a
+// demotion closes a stream even though the token itself remains usable until
+// it expires.
+func RevalidateSession(ctx context.Context, claims *Claims) (string, bool) {
+	if claims == nil || claims.UniqueID == "" || claims.Username == "" {
+		return "", false
+	}
+	if claims.ExpiresAt == nil || !claims.ExpiresAt.After(time.Now()) {
+		return "", false
+	}
+	if IsRevoked(ctx, claims.UniqueID) {
+		return "", false
+	}
+	role, ok := sessionVersionValid(ctx, claims)
+	if !ok {
+		return "", false
+	}
+	if claims.TokenVersion == 0 {
+		authStoresMu.RLock()
+		us := sessionUserLookup
+		authStoresMu.RUnlock()
+		if us != nil {
+			user, err := us.GetUserByUsername(ctx, claims.Username)
+			if err != nil {
+				return "", false
+			}
+			return user.Role, true
+		}
+	}
+	return role, true
+}
+
+// RevalidateContext re-checks the session recorded in a request context by
+// Middleware. It covers both JWT and personal-access-token authentication so
+// long-lived streams built on top of the protected subrouter can close when
+// the underlying credential stops being valid. Returns false when no
+// credential is recorded or the live check fails.
+func RevalidateContext(ctx context.Context) bool {
+	raw, _ := ctx.Value(ctxKeyAuthToken).(string)
+	if raw == "" {
 		return false
 	}
-	return user.TokenVersion == claims.TokenVersion
+	expectedRole := RoleFromContext(ctx)
+	if expectedRole == "" {
+		return false
+	}
+	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), constants.RevocationCheckTimeout)
+	defer cancel()
+	if strings.HasPrefix(raw, patTokenPrefix) {
+		_, liveRole, _, ok := authenticatePATContext(checkCtx, raw)
+		return ok && liveRole == expectedRole
+	}
+	claims, err := ValidateToken(raw)
+	if err != nil || claims == nil || claims.TokenType != TokenTypeAccess || claims.UniqueID == "" {
+		return false
+	}
+	liveRole, ok := RevalidateSession(checkCtx, claims)
+	return ok && liveRole == expectedRole
 }
 
 func UsernameFromContext(ctx context.Context) string {

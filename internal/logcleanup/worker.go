@@ -99,16 +99,21 @@ func (w *Worker) runCleanup(ctx context.Context) {
 
 	// The cutoff must share the canonical UTC layout of stored timestamps so
 	// SQLite's TEXT comparison deletes only rows older than the retention
-	// window.
-	cutoff := runiccommon.FirewallTimestampCutoff(time.Now().AddDate(0, 0, -retentionDays))
+	// window. Future rows beyond the ingestion skew are deleted as well:
+	// they could never age past the cutoff, and datetime() classifies legacy
+	// RFC3339 values by instant so a recent unnormalized row is not mistaken
+	// for a future one.
+	now := time.Now()
+	cutoff := runiccommon.FirewallTimestampCutoff(now.AddDate(0, 0, -retentionDays))
+	futureLimit := runiccommon.FirewallTimestampCutoff(now.Add(runiccommon.FirewallTimestampMaxFutureSkew))
 
 	totalDeleted := 0
 	batchSize := 1000
 
 	for {
 		result, err := w.logsDB.ExecContext(ctx,
-			"DELETE FROM firewall_logs WHERE id IN (SELECT id FROM firewall_logs WHERE timestamp < ? LIMIT ?)",
-			cutoff, batchSize,
+			"DELETE FROM firewall_logs WHERE id IN (SELECT id FROM firewall_logs WHERE timestamp < ? OR datetime(timestamp) > datetime(?) LIMIT ?)",
+			cutoff, futureLimit, batchSize,
 		)
 		if err != nil {
 			log.ErrorContext(ctx, "Failed to delete old logs", "error", err)

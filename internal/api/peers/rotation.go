@@ -154,7 +154,11 @@ func (h *Handler) RotatePeerKey(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (h *Handler) consumeRotationToken(ctx context.Context, hostname, token string) (int, string, bool, error) {
+// lookupRotationToken validates a rotation token for hostname without
+// consuming it. The agent retrieves the replacement key, tests it, and then
+// presents the same token to confirm; confirmation consumes the token
+// atomically. An expired token is cleared so it cannot be retried.
+func (h *Handler) lookupRotationToken(ctx context.Context, hostname, token string) (int, string, bool, error) {
 	var peerID64 int64
 	var newHMACKey string
 	var lastRotatedAt sql.NullString
@@ -170,9 +174,6 @@ func (h *Handler) consumeRotationToken(ctx context.Context, hostname, token stri
 			if parseErr != nil || time.Since(rotationTime) > 5*time.Minute {
 				return common.NewHTTPError(http.StatusUnauthorized, "expired rotation token")
 			}
-		}
-		if cerr := h.Store.ConsumeRotationTokenByIDTx(ctx, tx, int(peerID64)); cerr != nil {
-			return cerr
 		}
 		slog.Info("Agent retrieved new HMAC key",
 			"peer_id", peerID64,
@@ -237,7 +238,7 @@ func (h *Handler) AgentRotateKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_, newHMACKey, expired, err := h.consumeRotationToken(r.Context(), hostname, input.RotationToken)
+	_, newHMACKey, expired, err := h.lookupRotationToken(r.Context(), hostname, input.RotationToken)
 	if err != nil {
 		var httpErr *common.HTTPError
 		if errors.As(err, &httpErr) {
@@ -251,8 +252,6 @@ func (h *Handler) AgentRotateKey(w http.ResponseWriter, r *http.Request) {
 		common.RespondError(w, http.StatusUnauthorized, "expired rotation token")
 		return
 	}
-
-	w.Header().Set("X-New-HMAC-Key", newHMACKey)
 
 	common.RespondJSON(w, http.StatusOK, map[string]interface{}{
 		"new_hmac_key": newHMACKey,
@@ -292,12 +291,15 @@ func (h *Handler) AgentConfirmRotation(w http.ResponseWriter, r *http.Request) {
 	}
 
 	hostname := parseHostID(input.HostID)
-	// Manual peers have no agent and must never complete a rotation. Reject
-	// with the same unauthorized response as an invalid rotation token.
+	// This endpoint is public, so the rotation token is the only credential a
+	// caller can present. Verify it before revealing any rotation state:
+	// unknown hostnames, manual peers, peers without a rotation, and peers with
+	// a missing, wrong, or expired token all receive the same generic
+	// rejection, otherwise the endpoint becomes a hostname existence oracle.
 	peer, err := h.Store.GetPeerByHostname(r.Context(), hostname)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			common.RespondError(w, http.StatusNotFound, "peer not found")
+			common.RespondError(w, http.StatusUnauthorized, "invalid rotation token")
 			return
 		}
 		common.RespondError(w, http.StatusInternalServerError, "failed to query peer")
@@ -311,42 +313,48 @@ func (h *Handler) AgentConfirmRotation(w http.ResponseWriter, r *http.Request) {
 	rotationToken, _, err := h.Store.GetPeerRotationState(r.Context(), hostname)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			common.RespondError(w, http.StatusNotFound, "peer not found")
+			common.RespondError(w, http.StatusUnauthorized, "invalid rotation token")
 			return
 		}
 		common.RespondError(w, http.StatusInternalServerError, "failed to query peer")
 		return
 	}
-	if rotationToken == "" {
-		_, lastRotatedAt, err := h.Store.GetPeerIDAndLastRotatedAt(r.Context(), hostname)
-		if err != nil {
-			common.RespondError(w, http.StatusInternalServerError, "failed to query peer")
-			return
+	if rotationToken == "" || rotationToken != input.RotationToken {
+		if rotationToken != "" && input.RotationToken != "" {
+			slog.Warn("Invalid rotation token provided to confirm-rotation", "hostname", hostname)
 		}
-		if lastRotatedAt.Valid {
-			rotationTime, parseErr := parseSQLiteDatetime(lastRotatedAt.String)
-			if parseErr == nil && time.Since(rotationTime) < 10*time.Minute {
-				common.RespondJSON(w, http.StatusOK, map[string]string{
-					"status":  "already_confirmed",
-					"message": "Key rotation was already completed",
-				})
-				return
-			}
-		}
-		common.RespondError(w, http.StatusBadRequest, "no rotation in progress")
-		return
-	}
-	if input.RotationToken == "" {
-		common.RespondError(w, http.StatusBadRequest, "rotation_token is required")
-		return
-	}
-	if rotationToken != input.RotationToken {
-		slog.Warn("Invalid rotation token provided to confirm-rotation", "hostname", hostname)
 		common.RespondError(w, http.StatusUnauthorized, "invalid rotation token")
 		return
 	}
-	err = h.Store.ConfirmRotation(r.Context(), hostname)
+
+	// Enforce the same token lifetime as the retrieve path. An expired token is
+	// rejected with the same generic response so its age is not observable.
+	_, lastRotatedAt, err := h.Store.GetPeerIDAndLastRotatedAt(r.Context(), hostname)
 	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			common.RespondError(w, http.StatusUnauthorized, "invalid rotation token")
+			return
+		}
+		common.RespondError(w, http.StatusInternalServerError, "failed to query peer")
+		return
+	}
+	if lastRotatedAt.Valid {
+		rotationTime, parseErr := parseSQLiteDatetime(lastRotatedAt.String)
+		if parseErr != nil || time.Since(rotationTime) > 5*time.Minute {
+			common.RespondError(w, http.StatusUnauthorized, "invalid rotation token")
+			return
+		}
+	}
+
+	err = h.Store.ConfirmRotation(r.Context(), hostname, input.RotationToken)
+	if err != nil {
+		// A conditional update that no longer matches means the rotation was
+		// consumed or replaced between validation and confirmation; answer
+		// with the same generic rejection as any other invalid token.
+		if errors.Is(err, sql.ErrNoRows) {
+			common.RespondError(w, http.StatusUnauthorized, "invalid rotation token")
+			return
+		}
 		common.RespondError(w, http.StatusInternalServerError, "failed to confirm rotation")
 		return
 	}

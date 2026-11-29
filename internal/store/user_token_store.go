@@ -30,16 +30,20 @@ const (
 
 // UserAPIToken is the canonical row representation of a personal access token.
 // TokenHash is the SHA256 hex digest; the raw token is never persisted.
+// TokenVersion is the owning user's session epoch at creation time. Lookup
+// requires it to match the live users.token_version, so a password change
+// revokes every PAT minted under the previous epoch.
 type UserAPIToken struct {
-	ID         int64
-	UserID     int
-	Name       string
-	TokenHash  string
-	Prefix     string
-	ExpiresAt  sql.NullString
-	LastUsedAt sql.NullString
-	IsRevoked  bool
-	CreatedAt  sql.NullString
+	ID           int64
+	UserID       int
+	Name         string
+	TokenHash    string
+	Prefix       string
+	ExpiresAt    sql.NullString
+	LastUsedAt   sql.NullString
+	IsRevoked    bool
+	TokenVersion int
+	CreatedAt    sql.NullString
 }
 
 // UserAPITokenView is the masked list representation of a personal access
@@ -105,14 +109,20 @@ func MaskPATDisplay(prefix string) string {
 // caller must have generated the raw token (see GeneratePAT) and is
 // responsible for displaying it once. A nil expiresAt means the token never
 // expires.
+//
+// The row is stamped with the owner's current session epoch in the same
+// statement, so the credential is bound to the password epoch it was issued
+// under without a second query. A password change bumps the user's epoch and
+// LookupByHash then refuses the token.
 func (s *UserTokenStore) CreateToken(ctx context.Context, userID int, name, tokenHash, prefix string, expiresAt *time.Time) (int64, error) {
 	var expiresVal interface{}
 	if expiresAt != nil {
 		expiresVal = expiresAt.UTC().Format(time.RFC3339)
 	}
 	result, err := s.db.ExecContext(ctx,
-		`INSERT INTO user_api_tokens (user_id, name, token_hash, prefix, expires_at) VALUES (?, ?, ?, ?, ?)`,
-		userID, name, tokenHash, prefix, expiresVal)
+		`INSERT INTO user_api_tokens (user_id, name, token_hash, prefix, expires_at, token_version)
+		 VALUES (?, ?, ?, ?, ?, (SELECT token_version FROM users WHERE id = ?))`,
+		userID, name, tokenHash, prefix, expiresVal, userID)
 	if err != nil {
 		return 0, fmt.Errorf("insert user api token: %w", err)
 	}
@@ -174,20 +184,25 @@ func (s *UserTokenStore) RevokeToken(ctx context.Context, id int64, userID int) 
 }
 
 // LookupByHash resolves a token by its SHA256 hex digest, enforcing the
-// revoked flag and expiry in SQL. The stored digest is additionally verified
-// with a constant-time comparison so digest equality never depends on
-// short-circuit string comparison. Expired or revoked tokens (and unknown
-// digests) surface as sql.ErrNoRows so callers can use errors.Is.
+// revoked flag, expiry, and the live session epoch in SQL. The join requires
+// user_api_tokens.token_version to equal the owner's current users.token_version,
+// so a password change (which bumps the epoch) makes every PAT minted under
+// the old credential invalid atomically. The stored digest is additionally
+// verified with a constant-time comparison so digest equality never depends on
+// short-circuit string comparison. Expired, revoked, epoch-stale, and unknown
+// digests surface as sql.ErrNoRows so callers can use errors.Is.
 func (s *UserTokenStore) LookupByHash(ctx context.Context, tokenHash string) (UserAPIToken, error) {
 	var t UserAPIToken
 	var isRevoked int
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id, user_id, name, token_hash, prefix, expires_at, last_used_at, is_revoked, created_at
-		 FROM user_api_tokens
-		 WHERE token_hash = ? AND is_revoked = 0
-		   AND (expires_at IS NULL OR datetime(expires_at) > datetime('now'))`,
+		`SELECT t.id, t.user_id, t.name, t.token_hash, t.prefix, t.expires_at, t.last_used_at, t.is_revoked, t.token_version, t.created_at
+		 FROM user_api_tokens t
+		 JOIN users u ON u.id = t.user_id
+		 WHERE t.token_hash = ? AND t.is_revoked = 0
+		   AND t.token_version = u.token_version
+		   AND (t.expires_at IS NULL OR datetime(t.expires_at) > datetime('now'))`,
 		tokenHash,
-	).Scan(&t.ID, &t.UserID, &t.Name, &t.TokenHash, &t.Prefix, &t.ExpiresAt, &t.LastUsedAt, &isRevoked, &t.CreatedAt)
+	).Scan(&t.ID, &t.UserID, &t.Name, &t.TokenHash, &t.Prefix, &t.ExpiresAt, &t.LastUsedAt, &isRevoked, &t.TokenVersion, &t.CreatedAt)
 	if err != nil {
 		return UserAPIToken{}, fmt.Errorf("lookup user api token: %w", err)
 	}

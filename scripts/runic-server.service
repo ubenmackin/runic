@@ -24,6 +24,7 @@ Environment=RUNIC_PORT=60443
 Environment=RUNIC_CONTROL_PLANE=localhost:60443
 
 # Security hardening
+UMask=0077
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectHome=yes

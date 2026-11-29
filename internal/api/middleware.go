@@ -501,3 +501,47 @@ func RequireRefreshCookie() mux.MiddlewareFunc {
 		})
 	}
 }
+
+// accessTokenCookieName is the host-only session cookie the browser UI sends.
+// SameSite=Strict does not separate sibling subdomains or ports (site ignores
+// both), so a page on an attacker-controlled same-site origin still attaches
+// this cookie to its requests; origin validation is the server-side boundary.
+const accessTokenCookieName = "runic_access_token"
+
+// RequireSameOriginForMutations returns a middleware that rejects
+// cookie-authenticated state-changing requests whose Origin (or, when Origin
+// is absent, Referer) names a different origin. CORS prevents the attacker
+// from reading the response but not from causing the side effect, so the
+// server must validate the origin itself. Requests with neither header are
+// non-browser clients (CLI, automation) and pass, as do Bearer/PAT requests:
+// the gate applies only when the session cookie is present, and cross-origin
+// scripts cannot attach a Bearer header without a CORS preflight.
+func RequireSameOriginForMutations(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isStateChangingMethod(r.Method) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		cookie, err := r.Cookie(accessTokenCookieName)
+		if err != nil || cookie.Value == "" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if !common.SameOriginRequest(r) {
+			common.RespondError(w, http.StatusForbidden, "invalid request origin")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// isStateChangingMethod reports whether method mutates server state and so
+// needs cross-site request forgery protection.
+func isStateChangingMethod(method string) bool {
+	switch method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		return true
+	default:
+		return false
+	}
+}

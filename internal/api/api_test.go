@@ -5,6 +5,8 @@ package api
 
 import (
 	"bytes"
+	"context"
+	"crypto/tls"
 	"database/sql"
 	"encoding/json"
 	"io"
@@ -12,10 +14,14 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/gorilla/mux"
 	_ "github.com/mattn/go-sqlite3"
 
+	authhandlers "runic/internal/api/auth"
 	"runic/internal/api/common"
+	"runic/internal/auth"
 	"runic/internal/engine"
 	"runic/internal/store"
 	"runic/internal/testutil"
@@ -1090,5 +1096,350 @@ func TestResponseHeaders(t *testing.T) {
 
 	if w.Header().Get("Content-Type") != "application/json" {
 		t.Errorf("expected Content-Type application/json, got %s", w.Header().Get("Content-Type"))
+	}
+}
+
+// TestPATCreationRateLimiterIgnoresSpoofedXFF proves PAT creation is wired to
+// the spoof-proof strict limiter: five requests with a rotating
+// X-Forwarded-For share one TCP-peer bucket, so the sixth is rejected.
+func TestPATCreationRateLimiterIgnoresSpoofedXFF(t *testing.T) {
+	api, database, cleanup := setupTestAPI(t)
+	defer cleanup()
+
+	auth.JwtKeyMu.Lock()
+	previousKey := auth.JwtKey
+	auth.JwtKey = []byte("pat-route-rate-limit-test-signing-key-0123456789")
+	auth.JwtKeyMu.Unlock()
+	t.Cleanup(func() {
+		auth.JwtKeyMu.Lock()
+		auth.JwtKey = previousKey
+		auth.JwtKeyMu.Unlock()
+	})
+
+	tokenStore := store.NewTokenStore(database)
+	auth.SetTokenStore(tokenStore)
+	t.Cleanup(func() { auth.SetTokenStore(nil) })
+	userStore := store.NewUserStore(database)
+	auth.SetSessionUserStore(userStore)
+	t.Cleanup(func() { auth.SetSessionUserStore(nil) })
+
+	ctx := context.Background()
+	userID, err := userStore.CreateUser(ctx, nil, "patroutelimit", "bcrypt-hash", "", "admin")
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	user, err := userStore.GetUserByID(ctx, int(userID))
+	if err != nil {
+		t.Fatalf("GetUserByID: %v", err)
+	}
+	accessToken, err := auth.GenerateTokenWithIdentity(user.Username, user.Role, auth.TokenTypeAccess, user.ID, user.TokenVersion, time.Hour)
+	if err != nil {
+		t.Fatalf("GenerateTokenWithIdentity: %v", err)
+	}
+
+	router := mux.NewRouter()
+	api.RegisterRoutes(router, t.TempDir())
+	t.Cleanup(api.TokenRateLimiter.Stop)
+
+	spoofed := []string{
+		"198.51.100.101",
+		"198.51.100.102",
+		"198.51.100.103",
+		"198.51.100.104",
+		"198.51.100.105",
+	}
+	for i, xff := range spoofed {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/users/me/tokens", strings.NewReader(`{"name":"token"}`))
+		req.RemoteAddr = "203.0.113.70:12345"
+		req.Header.Set("Authorization", "Bearer "+accessToken)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Forwarded-For", xff)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		if w.Code != http.StatusCreated {
+			t.Fatalf("request %d with spoofed XFF %q: got status %d, want %d: %s", i+1, xff, w.Code, http.StatusCreated, w.Body.String())
+		}
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/users/me/tokens", strings.NewReader(`{"name":"token"}`))
+	req.RemoteAddr = "203.0.113.70:12345"
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Forwarded-For", "198.51.100.199")
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusTooManyRequests {
+		t.Fatalf("6th request with rotated XFF: got status %d, want %d (PAT limiter keyed on spoofable header)", w.Code, http.StatusTooManyRequests)
+	}
+}
+
+// TestProtectedMutationsRejectCrossOrigin proves the protected subrouter rejects
+// a cookie-authenticated state-changing request whose Origin names a same-site
+// sibling host, port, or scheme, while non-browser requests without an Origin
+// and genuine same-origin requests still reach the handler.
+func TestProtectedMutationsRejectCrossOrigin(t *testing.T) {
+	api, database, cleanup := setupTestAPI(t)
+	defer cleanup()
+
+	auth.JwtKeyMu.Lock()
+	previousKey := auth.JwtKey
+	auth.JwtKey = []byte("same-origin-mutation-test-signing-key-0123456789")
+	auth.JwtKeyMu.Unlock()
+	t.Cleanup(func() {
+		auth.JwtKeyMu.Lock()
+		auth.JwtKey = previousKey
+		auth.JwtKeyMu.Unlock()
+	})
+
+	auth.SetTokenStore(store.NewTokenStore(database))
+	t.Cleanup(func() { auth.SetTokenStore(nil) })
+
+	userStore := store.NewUserStore(database)
+	ctx := context.Background()
+	userID, err := userStore.CreateUser(ctx, nil, "originuser", "bcrypt-hash", "", "admin")
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	user, err := userStore.GetUserByID(ctx, int(userID))
+	if err != nil {
+		t.Fatalf("GetUserByID: %v", err)
+	}
+	accessToken, err := auth.GenerateTokenWithIdentity(user.Username, user.Role, auth.TokenTypeAccess, user.ID, user.TokenVersion, time.Hour)
+	if err != nil {
+		t.Fatalf("GenerateTokenWithIdentity: %v", err)
+	}
+
+	router := mux.NewRouter()
+	api.RegisterRoutes(router, t.TempDir())
+	t.Cleanup(api.TokenRateLimiter.Stop)
+
+	tests := []struct {
+		name       string
+		origin     string
+		wantStatus int
+	}{
+		{
+			name:       "foreign sibling subdomain rejected",
+			origin:     "https://evil.home.lan:60443",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "foreign sibling port rejected",
+			origin:     "https://runic.home.lan:3000",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "cross-scheme origin rejected",
+			origin:     "http://runic.home.lan:60443",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "absent origin allowed for non-browser clients",
+			wantStatus: http.StatusCreated,
+		},
+		{
+			name:       "same origin allowed",
+			origin:     "https://runic.home.lan:60443",
+			wantStatus: http.StatusCreated,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/users/me/tokens", strings.NewReader(`{"name":"origin-test"}`))
+			req.Host = "runic.home.lan:60443"
+			req.TLS = &tls.ConnectionState{}
+			req.RemoteAddr = "203.0.113.55:12345"
+			req.Header.Set("Content-Type", "application/json")
+			req.AddCookie(&http.Cookie{Name: "runic_access_token", Value: accessToken})
+			if tt.origin != "" {
+				req.Header.Set("Origin", tt.origin)
+			}
+
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, req)
+
+			if w.Code != tt.wantStatus {
+				t.Fatalf("status = %d, want %d: %s", w.Code, tt.wantStatus, w.Body.String())
+			}
+		})
+	}
+}
+
+// TestSetupProxyCannotClaimBootstrap proves a same-host reverse proxy cannot
+// use its loopback connection to create the first administrator. The proxy
+// wrapper forwards to the real router and adds the forwarding headers a real
+// proxy would send; only a request carrying the out-of-band setup secret may
+// complete the bootstrap.
+func TestSetupProxyCannotClaimBootstrap(t *testing.T) {
+	authhandlers.ResetSetupRateLimit()
+	t.Cleanup(authhandlers.ResetSetupRateLimit)
+
+	api, database, cleanup := setupTestAPI(t)
+	defer cleanup()
+
+	auth.JwtKeyMu.Lock()
+	previousKey := auth.JwtKey
+	auth.JwtKey = []byte("setup-proxy-test-signing-key-0123456789")
+	auth.JwtKeyMu.Unlock()
+	t.Cleanup(func() {
+		auth.JwtKeyMu.Lock()
+		auth.JwtKey = previousKey
+		auth.JwtKeyMu.Unlock()
+	})
+
+	const setupSecret = "test-setup-secret-0123456789abcdef"
+	api.Auth.SetupSecret = setupSecret
+
+	router := mux.NewRouter()
+	api.RegisterRoutes(router, t.TempDir())
+	t.Cleanup(api.TokenRateLimiter.Stop)
+
+	// Give the handler an independent budget longer than the default handler
+	// timeout: bcrypt password hashing under the full race suite can consume
+	// the 5-second default and surface as a spurious "begin tx: context
+	// deadline exceeded" 500. WithHandlerTimeout keeps a parent deadline that
+	// is already at least its default, so the wrapper below extends the
+	// server-side budget without changing the assertions under test.
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+		defer cancel()
+		router.ServeHTTP(w, r.WithContext(ctx))
+	}))
+	defer target.Close()
+
+	// The proxy's outbound connection to target arrives from loopback, exactly
+	// like a same-host nginx/Caddy/Traefik would appear to the server.
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, "read request body", http.StatusBadGateway)
+			return
+		}
+		req, err := http.NewRequestWithContext(r.Context(), r.Method, target.URL+r.URL.Path, bytes.NewReader(body))
+		if err != nil {
+			http.Error(w, "build proxy request", http.StatusBadGateway)
+			return
+		}
+		req.Header = r.Header.Clone()
+		req.Header.Set("X-Forwarded-For", "203.0.113.9")
+		req.Header.Set("X-Real-IP", "203.0.113.9")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			http.Error(w, "proxy request failed", http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+	}))
+	defer proxy.Close()
+
+	postSetup := func(endpoint, secret string) (int, string) {
+		req, err := http.NewRequest(http.MethodPost, endpoint+"/api/v1/setup",
+			strings.NewReader(`{"username":"proxyadmin","password":"password123"}`))
+		if err != nil {
+			t.Fatalf("build setup request: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if secret != "" {
+			req.Header.Set(authhandlers.SetupSecretHeader, secret)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("setup request: %v", err)
+		}
+		defer resp.Body.Close()
+		payload, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("read setup response: %v", err)
+		}
+		return resp.StatusCode, string(payload)
+	}
+
+	countUsers := func() int {
+		t.Helper()
+		var count int
+		if err := database.QueryRow("SELECT COUNT(*) FROM users").Scan(&count); err != nil {
+			t.Fatalf("count users: %v", err)
+		}
+		return count
+	}
+
+	// A direct loopback call without the secret is rejected too: the secret,
+	// not the peer address, is the bootstrap authority.
+	if code, body := postSetup(target.URL, ""); code != http.StatusForbidden {
+		t.Fatalf("direct loopback setup without secret: status = %d, want %d: %s", code, http.StatusForbidden, body)
+	}
+	if got := countUsers(); got != 0 {
+		t.Fatalf("direct loopback setup without secret created %d users", got)
+	}
+
+	if code, body := postSetup(proxy.URL, ""); code != http.StatusForbidden {
+		t.Fatalf("proxied setup without secret: status = %d, want %d: %s", code, http.StatusForbidden, body)
+	}
+	if got := countUsers(); got != 0 {
+		t.Fatalf("proxied setup without secret created %d users", got)
+	}
+
+	if code, body := postSetup(proxy.URL, setupSecret); code != http.StatusCreated {
+		t.Fatalf("proxied setup with secret: status = %d, want %d: %s", code, http.StatusCreated, body)
+	}
+	var count int
+	if err := database.QueryRow("SELECT COUNT(*) FROM users WHERE username = ?", "proxyadmin").Scan(&count); err != nil {
+		t.Fatalf("count bootstrapped users: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("expected the secret-bearing setup to create the bootstrap administrator, got %d", count)
+	}
+}
+
+// TestMetricsRequiresLoopbackOrAuth proves the unauthenticated metrics route is
+// not exposed to network callers while local scrapers still work.
+func TestMetricsRequiresLoopbackOrAuth(t *testing.T) {
+	api, _, cleanup := setupTestAPI(t)
+	defer cleanup()
+
+	router := mux.NewRouter()
+	api.RegisterRoutes(router, t.TempDir())
+	t.Cleanup(api.TokenRateLimiter.Stop)
+
+	remote := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	remote.RemoteAddr = "203.0.113.10:12345"
+	remoteRecorder := httptest.NewRecorder()
+	router.ServeHTTP(remoteRecorder, remote)
+
+	if remoteRecorder.Code != http.StatusForbidden {
+		t.Fatalf("remote /metrics: status = %d, want %d", remoteRecorder.Code, http.StatusForbidden)
+	}
+	if strings.Contains(remoteRecorder.Body.String(), "go_goroutines") {
+		t.Fatal("remote /metrics response leaked Prometheus telemetry")
+	}
+
+	// A same-host proxy also connects from loopback, so forwarding headers
+	// must not turn a proxied request into an allowed metrics scrape.
+	proxied := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	proxied.RemoteAddr = "127.0.0.1:12345"
+	proxied.Header.Set("X-Forwarded-For", "203.0.113.10")
+	proxiedRecorder := httptest.NewRecorder()
+	router.ServeHTTP(proxiedRecorder, proxied)
+
+	if proxiedRecorder.Code != http.StatusForbidden {
+		t.Fatalf("proxied /metrics: status = %d, want %d", proxiedRecorder.Code, http.StatusForbidden)
+	}
+	if strings.Contains(proxiedRecorder.Body.String(), "go_goroutines") {
+		t.Fatal("proxied /metrics response leaked Prometheus telemetry")
+	}
+
+	local := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	local.RemoteAddr = "127.0.0.1:12345"
+	localRecorder := httptest.NewRecorder()
+	router.ServeHTTP(localRecorder, local)
+
+	if localRecorder.Code != http.StatusOK {
+		t.Fatalf("loopback /metrics: status = %d, want %d", localRecorder.Code, http.StatusOK)
+	}
+	if !strings.Contains(localRecorder.Body.String(), "go_goroutines") {
+		t.Fatal("loopback /metrics response did not contain Prometheus telemetry")
 	}
 }

@@ -306,6 +306,53 @@ func TestWorker_runCleanup(t *testing.T) {
 		}
 	})
 
+	t.Run("far-future row is deleted", func(t *testing.T) {
+		mainDB, logsDB, cleanup := setupTestDatabases(t)
+		defer cleanup()
+
+		_, err := mainDB.Exec("INSERT INTO system_config (key, value) VALUES ('log_retention_days', '30')")
+		if err != nil {
+			t.Fatalf("Failed to insert config: %v", err)
+		}
+
+		farFuture := "9999-12-31 23:59:59"
+		_, err = logsDB.Exec(
+			"INSERT INTO firewall_logs (timestamp, peer_id, source_ip, dest_ip, protocol, action) VALUES (?, 'peer-future', '10.0.0.1', '10.0.0.2', 'tcp', 'ACCEPT')",
+			farFuture,
+		)
+		if err != nil {
+			t.Fatalf("Failed to insert far-future log: %v", err)
+		}
+
+		recent := runiccommon.FirewallTimestampCutoff(time.Now().Add(-time.Hour))
+		_, err = logsDB.Exec(
+			"INSERT INTO firewall_logs (timestamp, peer_id, source_ip, dest_ip, protocol, action) VALUES (?, 'peer-recent', '10.0.0.1', '10.0.0.2', 'tcp', 'ACCEPT')",
+			recent,
+		)
+		if err != nil {
+			t.Fatalf("Failed to insert recent log: %v", err)
+		}
+
+		worker := NewWorker(mainDB, logsDB)
+		worker.runCleanup(context.Background())
+
+		var count int
+		if err := logsDB.QueryRow("SELECT COUNT(*) FROM firewall_logs").Scan(&count); err != nil {
+			t.Fatalf("Failed to count logs: %v", err)
+		}
+		if count != 1 {
+			t.Errorf("Expected only the recent log to remain, got %d", count)
+		}
+
+		var peerID string
+		if err := logsDB.QueryRow("SELECT peer_id FROM firewall_logs").Scan(&peerID); err != nil {
+			t.Fatalf("Failed to get remaining peer_id: %v", err)
+		}
+		if peerID != "peer-recent" {
+			t.Errorf("Expected recent row to remain, got %q", peerID)
+		}
+	})
+
 	t.Run("batch deletion 1000 at a time", func(t *testing.T) {
 		mainDB, logsDB, cleanup := setupTestDatabases(t)
 		defer cleanup()

@@ -399,13 +399,17 @@ func ApplySession(ctx context.Context, database db.DB, sessionID int64, changeWo
 
 	stagingToRealService := make(map[int64]int64)
 
+	// Staged service mappings are created by the parser with only
+	// name/ports/protocol, so source_ports and direction_hint can be NULL.
+	// Scan them as nullable so NULL yields an empty value instead of
+	// aborting the whole apply with a scan error.
 	type svcMapping struct {
 		StagingID     int64
 		Name          string
 		Ports         string
-		SourcePorts   string
+		SourcePorts   sql.NullString
 		Protocol      string
-		DirectionHint string
+		DirectionHint sql.NullString
 	}
 	var svcMappings []svcMapping
 
@@ -424,16 +428,16 @@ func ApplySession(ctx context.Context, database db.DB, sessionID int64, changeWo
 	}
 
 	for _, sm := range svcMappings {
-		dirHint := sm.DirectionHint
+		dirHint := sm.DirectionHint.String
 		if dirHint == "" {
 			dirHint = "inbound"
 		}
-		if err := validateImportedService(sm.Protocol, sm.Ports, sm.SourcePorts); err != nil {
+		if err := validateImportedService(sm.Protocol, sm.Ports, sm.SourcePorts.String); err != nil {
 			return nil, fmt.Errorf("invalid service mapping %d (%s): %w", sm.StagingID, sm.Name, err)
 		}
 		res, err := tx.ExecContext(ctx,
 			"INSERT INTO services (name, ports, source_ports, protocol, direction_hint) VALUES (?, ?, ?, ?, ?)",
-			sm.Name, sm.Ports, sm.SourcePorts, sm.Protocol, dirHint,
+			sm.Name, sm.Ports, sm.SourcePorts.String, sm.Protocol, dirHint,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("create service %s: %w", sm.Name, err)

@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	runiccommon "runic/internal/common"
 	"runic/internal/common/constants"
 	"runic/internal/common/log"
 )
@@ -14,11 +15,33 @@ type rateLimitEntry struct {
 	failedAttempts int
 	lockedUntil    time.Time
 	lastSeen       time.Time
+	// username is retained on the entry so eviction can update the reverse
+	// index without parsing the composite key (a username may itself contain
+	// the ':' separator).
+	username string
 }
 
 const (
 	maxFailedAttempts = 5
 	lockoutDuration   = 15 * time.Minute
+
+	// maxRateLimitKeyLength bounds the composite "username:remoteAddr" key.
+	// The handler validates usernames to maxUsernameLength and the client-IP
+	// portion is capped, so this is defense in depth for direct callers.
+	maxRateLimitKeyLength = 320
+
+	// maxRemoteAddrKeyLength bounds the address portion of a rate-limit key.
+	// A full IPv6 literal plus scope is far below this bound.
+	maxRemoteAddrKeyLength = 64
+
+	// maxRateLimitEntries caps the in-memory failure store so an
+	// unauthenticated client cannot grow it without limit by spraying
+	// usernames. At capacity the oldest entry is evicted.
+	maxRateLimitEntries = 10000
+
+	// maxLoggedUsernameLength bounds a username included in a log line. A
+	// request may carry a near-1MiB username; logs must not echo it whole.
+	maxLoggedUsernameLength = 64
 )
 
 var ErrAccountLocked = errors.New("account locked, try again later")
@@ -79,8 +102,26 @@ func startCleanupLazy() {
 
 // getRateLimitKey returns a combined username+IP key for per-account-per-IP rate limiting.
 // This prevents both single-account brute force and cross-account password spraying.
+// The key is length-bounded so pathological input cannot seed an oversized map key.
 func getRateLimitKey(username, remoteAddr string) string {
-	return username + ":" + remoteAddr
+	key := username + ":" + remoteAddr
+	if len(key) > maxRateLimitKeyLength {
+		return key[:maxRateLimitKeyLength]
+	}
+	return key
+}
+
+// boundRateLimitPart truncates a single key component to maxLen bytes.
+func boundRateLimitPart(value string, maxLen int) string {
+	if len(value) > maxLen {
+		return value[:maxLen]
+	}
+	return value
+}
+
+// truncateUsernameForLog bounds a username before it is written to a log line.
+func truncateUsernameForLog(username string) string {
+	return runiccommon.TruncateString(username, maxLoggedUsernameLength)
 }
 
 // CheckAndRecordFailure checks and records a failed login attempt, returning
@@ -92,13 +133,21 @@ func getRateLimitKey(username, remoteAddr string) string {
 func CheckAndRecordFailure(ctx context.Context, username string, remoteAddr string) error {
 	startCleanupLazy()
 
+	// Bound both components before they enter the store or the reverse index.
+	// The login handler validates first; this protects direct callers.
+	username = boundRateLimitPart(username, maxUsernameLength)
+	remoteAddr = boundRateLimitPart(remoteAddr, maxRemoteAddrKeyLength)
+
 	rateLimitMutex.Lock()
 	defer rateLimitMutex.Unlock()
 
 	key := getRateLimitKey(username, remoteAddr)
 	entry, exists := rateLimitStore[key]
 	if !exists {
-		entry = &rateLimitEntry{}
+		if len(rateLimitStore) >= maxRateLimitEntries {
+			evictOldestRateLimitEntry()
+		}
+		entry = &rateLimitEntry{username: username}
 		rateLimitStore[key] = entry
 		rateLimitByUser[username] = append(rateLimitByUser[username], key)
 	}
@@ -113,7 +162,7 @@ func CheckAndRecordFailure(ctx context.Context, username string, remoteAddr stri
 	if entry.failedAttempts >= maxFailedAttempts {
 		entry.lockedUntil = time.Now().Add(lockoutDuration)
 		log.WarnContext(ctx, "account locked due to failed login attempts",
-			"username", username, "remote_addr", remoteAddr, "duration", lockoutDuration, "failed_attempts", entry.failedAttempts)
+			"username", truncateUsernameForLog(username), "remote_addr", remoteAddr, "duration", lockoutDuration, "failed_attempts", entry.failedAttempts)
 	}
 
 	return nil
@@ -168,13 +217,22 @@ func CleanupStaleEntries() {
 // evictRateLimitEntry removes a single entry from both the primary store and
 // the reverse index. Must be called with rateLimitMutex held.
 func evictRateLimitEntry(key string) {
+	entry := rateLimitStore[key]
 	delete(rateLimitStore, key)
-	// Recover the username from the key (everything before the first colon).
-	username := key
-	for i := 0; i < len(key); i++ {
-		if key[i] == ':' {
-			username = key[:i]
-			break
+	// The entry carries its own username, so a username containing the ':'
+	// separator is evicted from the correct reverse-index bucket. Fall back to
+	// parsing the key for entries inserted directly by tests or older code.
+	username := ""
+	if entry != nil {
+		username = entry.username
+	}
+	if username == "" {
+		username = key
+		for i := 0; i < len(key); i++ {
+			if key[i] == ':' {
+				username = key[:i]
+				break
+			}
 		}
 	}
 	if keys, ok := rateLimitByUser[username]; ok {
@@ -188,6 +246,37 @@ func evictRateLimitEntry(key string) {
 		if len(rateLimitByUser[username]) == 0 {
 			delete(rateLimitByUser, username)
 		}
+	}
+}
+
+// evictOldestRateLimitEntry frees one slot when the store is at capacity by
+// evicting the least-recently-seen entry that is not currently locked out.
+// Active lockouts are retained while any unlocked entry exists; if every entry
+// is locked the oldest lock is evicted so memory stays bounded. Must be called
+// with rateLimitMutex held.
+func evictOldestRateLimitEntry() {
+	now := time.Now()
+	oldestKey := ""
+	var oldestSeen time.Time
+	for key, entry := range rateLimitStore {
+		if entry.lockedUntil.After(now) {
+			continue
+		}
+		if oldestKey == "" || entry.lastSeen.Before(oldestSeen) {
+			oldestKey = key
+			oldestSeen = entry.lastSeen
+		}
+	}
+	if oldestKey == "" {
+		for key, entry := range rateLimitStore {
+			if oldestKey == "" || entry.lastSeen.Before(oldestSeen) {
+				oldestKey = key
+				oldestSeen = entry.lastSeen
+			}
+		}
+	}
+	if oldestKey != "" {
+		evictRateLimitEntry(oldestKey)
 	}
 }
 

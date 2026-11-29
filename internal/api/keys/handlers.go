@@ -72,6 +72,18 @@ func (h *Handler) CreateKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Rotate the JWT key before the generic secret write so auth persists the
+	// new primary and previous key first. If persistence fails the running
+	// process keeps the old key pair and the handler fails without leaving
+	// memory ahead of storage.
+	if keyType == "jwt-secret" {
+		if err := auth.RotateJwtKey(r.Context(), []byte(newKey)); err != nil {
+			runiclog.Error("Failed to activate rotated JWT key", "error", err)
+			common.RespondError(w, http.StatusInternalServerError, "Failed to activate key")
+			return
+		}
+	}
+
 	if err := h.Keys.SetSecret(r.Context(), dbKey, newKey); err != nil {
 		common.RespondError(w, http.StatusInternalServerError, "Failed to store key")
 		return
@@ -86,11 +98,6 @@ func (h *Handler) CreateKey(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if keyType == "jwt-secret" {
-		if err := auth.RotateJwtKey(r.Context(), []byte(newKey)); err != nil {
-			runiclog.Error("Failed to activate rotated JWT key", "error", err)
-			common.RespondError(w, http.StatusInternalServerError, "Failed to activate key")
-			return
-		}
 		// Operator-initiated replacement must log out existing sessions, so
 		// drop the previous key instead of honoring the rotation window.
 		if err := auth.ClearJwtPrevKey(r.Context()); err != nil {

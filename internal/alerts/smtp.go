@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"html"
 	"log/slog"
+	"net"
 	"net/smtp"
 	"regexp"
 	"strings"
@@ -47,31 +48,47 @@ var (
 	dangerousMetaRegex = regexp.MustCompile(`(?i)<meta[^>]+http-equiv\s*=\s*["']?refresh["']?[^>]*>`)
 )
 
-// Default SMTP retry settings. Declared as consts (not vars) so concurrent
-// sends read them without synchronization and `go test -race` stays clean.
-// Do not convert back to mutable globals for test stubbing; inject failures
-// via the SMTP conversation path instead of mutating shared retry tuning.
+// Default SMTP retry, dial, and I/O settings. Declared as consts (not vars) so
+// concurrent sends read them without synchronization and `go test -race` stays
+// clean. Do not convert back to mutable globals for test stubbing; inject
+// failures via the SMTP conversation path instead of mutating shared tuning.
 const (
 	smtpMaxRetries  = 3
 	smtpBaseBackoff = 1 * time.Second
 	smtpMaxBackoff  = 8 * time.Second // 1s, 2s, 4s, 8s cap
+
+	// smtpDialTimeout bounds establishing the TCP or SMTPS connection.
+	smtpDialTimeout = 10 * time.Second
+	// smtpIOTimeout bounds the SMTP greeting and every conversation read or
+	// write, so a stalled server cannot pin the single alert processor
+	// goroutine while the alert queue fills.
+	smtpIOTimeout = 30 * time.Second
+	// smtpSendTimeout bounds a complete send including all retry attempts.
+	smtpSendTimeout = 2 * time.Minute
 )
 
 type SMTPSender struct {
-	config    SMTPConfig
-	encryptor *crypto.Encryptor
-	logger    *slog.Logger
-	database  db.Querier
+	config      SMTPConfig
+	encryptor   *crypto.Encryptor
+	logger      *slog.Logger
+	database    db.Querier
+	dialTimeout time.Duration
+	ioTimeout   time.Duration
+	// tlsConfig overrides the verified client TLS configuration. Production
+	// senders leave it nil; tests use it to trust a loopback test server.
+	tlsConfig *tls.Config
 }
 
 // NewSMTPSender creates a new SMTP sender. The encryptor is used to decrypt the SMTP password if it's encrypted.
 // The database is used to query instance_url for email footer links.
 func NewSMTPSender(config *SMTPConfig, encryptor *crypto.Encryptor, database db.Querier) *SMTPSender {
 	return &SMTPSender{
-		config:    *config,
-		encryptor: encryptor,
-		logger:    log.L().With("component", "smtp_sender"),
-		database:  database,
+		config:      *config,
+		encryptor:   encryptor,
+		logger:      log.L().With("component", "smtp_sender"),
+		database:    database,
+		dialTimeout: smtpDialTimeout,
+		ioTimeout:   smtpIOTimeout,
 	}
 }
 
@@ -179,6 +196,11 @@ func (s *SMTPSender) sendEmail(to, subject, body, contentType string) error {
 		auth = smtp.PlainAuth("", s.config.Username, password, s.config.Host)
 	}
 
+	// Bound the complete send (all retries included) so a stalled server
+	// cannot block the alert processor while its queue fills.
+	ctx, cancel := context.WithTimeout(context.Background(), smtpSendTimeout)
+	defer cancel()
+
 	// Retry with exponential backoff on transient SMTP failures.
 	var lastErr error
 	for attempt := 0; attempt <= smtpMaxRetries; attempt++ {
@@ -193,10 +215,17 @@ func (s *SMTPSender) sendEmail(to, subject, body, contentType string) error {
 				"backoff", backoff,
 				"last_error", lastErr,
 			)
-			time.Sleep(backoff)
+			select {
+			case <-ctx.Done():
+				return fmt.Errorf("failed to send email: %w", ctx.Err())
+			case <-time.After(backoff):
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("failed to send email: %w", err)
 		}
 
-		err := s.sendWithTLS(addr, auth, s.config.FromAddress, []string{to}, []byte(message))
+		err := s.sendWithTLS(ctx, addr, auth, s.config.FromAddress, []string{to}, []byte(message))
 		if err == nil {
 			s.logger.Info("email sent successfully",
 				"to", to,
@@ -216,67 +245,104 @@ func (s *SMTPSender) sendEmail(to, subject, body, contentType string) error {
 	return fmt.Errorf("failed to send email after %d attempts: %w", smtpMaxRetries+1, lastErr)
 }
 
-func (s *SMTPSender) sendWithTLS(addr string, auth smtp.Auth, from string, to []string, msg []byte) error {
+func (s *SMTPSender) sendWithTLS(ctx context.Context, addr string, auth smtp.Auth, from string, to []string, msg []byte) error {
 	var smtpConn *smtp.Client
+	dialer := &net.Dialer{Timeout: s.dialTimeoutValue()}
+	defer func() {
+		if smtpConn == nil {
+			return
+		}
+		if err := smtpConn.Close(); err != nil {
+			s.logger.Debug("failed to close SMTP client", "error", err)
+		}
+	}()
 
-	// SMTPS (direct TLS, typically port 465): connect with TLS from the start.
-	if s.config.UseSMTPS {
-		tlsConfig := &tls.Config{
+	tlsConfig := s.tlsConfig
+	if tlsConfig == nil {
+		tlsConfig = &tls.Config{
 			InsecureSkipVerify: false,
 			ServerName:         s.config.Host,
 		}
-		conn, err := tls.Dial("tcp", addr, tlsConfig)
+	}
+
+	// SMTPS (direct TLS, typically port 465): connect with TLS from the start.
+	if s.config.UseSMTPS {
+		conn, err := tls.DialWithDialer(dialer, "tcp", addr, tlsConfig)
 		if err != nil {
 			return fmt.Errorf("failed to connect to SMTPS server: %w", err)
 		}
-		defer func() {
-			if err := conn.Close(); err != nil {
-				s.logger.Debug("failed to close SMTPS connection", "error", err)
-			}
-		}()
+		if err := conn.SetDeadline(s.conversationDeadline(ctx)); err != nil {
+			_ = conn.Close()
+			return fmt.Errorf("failed to set SMTPS deadline: %w", err)
+		}
 
 		smtpConn, err = smtp.NewClient(conn, s.config.Host)
 		if err != nil {
+			_ = conn.Close()
 			return fmt.Errorf("failed to create SMTP client over TLS: %w", err)
 		}
 	} else {
 		// Standard SMTP with optional STARTTLS (ports 25, 587, etc.)
-		// NOTE: smtpConn.Close() (deferred below) is the sole owner of the
+		// NOTE: the deferred smtpConn.Close() is the sole owner of the
 		// underlying connection — no separate conn.Close() defer is needed.
-		var err error
-		conn, err := smtp.Dial(addr)
+		conn, err := dialer.DialContext(ctx, "tcp", addr)
 		if err != nil {
 			return fmt.Errorf("failed to connect to SMTP server: %w", err)
 		}
+		if err := conn.SetDeadline(s.conversationDeadline(ctx)); err != nil {
+			_ = conn.Close()
+			return fmt.Errorf("failed to set SMTP deadline: %w", err)
+		}
 
-		smtpConn = conn
+		smtpConn, err = smtp.NewClient(conn, s.config.Host)
+		if err != nil {
+			_ = conn.Close()
+			return fmt.Errorf("failed to create SMTP client: %w", err)
+		}
 
 		if s.config.UseTLS {
-			if ok, _ := conn.Extension("STARTTLS"); !ok {
+			if ok, _ := smtpConn.Extension("STARTTLS"); !ok {
 				// Fail closed: an on-path attacker can strip the STARTTLS
 				// advertisement, so a configured TLS requirement must never
 				// silently downgrade to plaintext.
-				_ = conn.Close()
 				return fmt.Errorf("SMTP server %s does not advertise STARTTLS but TLS is required", s.config.Host)
 			}
-			tlsConfig := &tls.Config{
-				InsecureSkipVerify: false,
-				ServerName:         s.config.Host,
-			}
-			if err := conn.StartTLS(tlsConfig); err != nil {
+			if err := smtpConn.StartTLS(tlsConfig); err != nil {
 				return fmt.Errorf("STARTTLS failed: %w", err)
 			}
 			s.logger.Debug("STARTTLS enabled for SMTP connection")
 		}
 	}
 
-	defer func() {
-		if err := smtpConn.Close(); err != nil {
-			s.logger.Debug("failed to close SMTP client", "error", err)
-		}
-	}()
-
 	return s.smtpConversation(smtpConn, auth, from, to, msg)
+}
+
+// dialTimeoutValue returns the configured dial timeout, falling back to the
+// package default for senders constructed directly (for example in tests).
+func (s *SMTPSender) dialTimeoutValue() time.Duration {
+	if s.dialTimeout > 0 {
+		return s.dialTimeout
+	}
+	return smtpDialTimeout
+}
+
+// ioTimeoutValue returns the configured SMTP I/O timeout, falling back to the
+// package default for senders constructed directly.
+func (s *SMTPSender) ioTimeoutValue() time.Duration {
+	if s.ioTimeout > 0 {
+		return s.ioTimeout
+	}
+	return smtpIOTimeout
+}
+
+// conversationDeadline bounds one SMTP connection's greeting and conversation.
+// The caller's context deadline wins when it is sooner than the I/O timeout.
+func (s *SMTPSender) conversationDeadline(ctx context.Context) time.Time {
+	deadline := time.Now().Add(s.ioTimeoutValue())
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	return deadline
 }
 
 // smtpConversation performs the standard SMTP conversation (Auth, Mail, Rcpt, Data)
@@ -324,6 +390,14 @@ func (s *SMTPSender) sanitizeHeaderValue(value string) string {
 
 func (s *SMTPSender) htmlEscape(text string) string {
 	return html.EscapeString(text)
+}
+
+// instanceSettingsLink builds the settings URL used in email footers from the
+// operator-supplied instance URL, escaping it for safe interpolation into an
+// href attribute. Stored values are origin-validated at the settings boundary,
+// so this is defense-in-depth for values written before that validation.
+func instanceSettingsLink(instanceURL string) string {
+	return html.EscapeString(instanceURL + "/settings")
 }
 
 // It removes dangerous HTML elements and attributes that could be used for XSS attacks.
@@ -568,7 +642,7 @@ func (s *SMTPSender) generateAlertHTML(event *AlertEvent, instanceURL string) st
 		messageContent = fmt.Sprintf(`<p style="font-size: 13px; color: %s; margin: 0 0 20px 0;">Details: %s</p>`, textDim, s.htmlEscape(event.Message))
 	}
 
-	settingsLink := instanceURL + "/settings"
+	settingsLink := instanceSettingsLink(instanceURL)
 
 	alertTitle := string(event.Type)
 	if event.Subject != "" {

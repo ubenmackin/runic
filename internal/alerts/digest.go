@@ -508,7 +508,7 @@ func (g *DigestGenerator) generateDigestHTML(digest *AlertDigest, summary *Diges
 		}
 	}
 
-	settingsLink := instanceURL + "/settings"
+	settingsLink := instanceSettingsLink(instanceURL)
 
 	html := fmt.Sprintf(`
 <!DOCTYPE html>

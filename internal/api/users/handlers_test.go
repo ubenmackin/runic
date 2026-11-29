@@ -192,6 +192,40 @@ func TestCreateUser_PasswordTooShort(t *testing.T) {
 	}
 }
 
+// TestCreateUser_UsernameTooLong proves the admin create path enforces the
+// same username cap the login and setup handlers use. Without it an oversized
+// account could be created and then never authenticate.
+func TestCreateUser_UsernameTooLong(t *testing.T) {
+	db, cleanup := testutil.SetupTestDB(t)
+	defer cleanup()
+
+	h := newTestHandler(db)
+	w := httptest.NewRecorder()
+	body, err := json.Marshal(map[string]string{
+		"username": strings.Repeat("a", store.MaxUsernameLength+1),
+		"password": "password123",
+	})
+	if err != nil {
+		t.Fatalf("marshal request: %v", err)
+	}
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/users", strings.NewReader(string(body)))
+	r = r.WithContext(withAdminContext(context.Background()))
+
+	h.CreateUser(w, r)
+
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("expected status %d, got %d: %s", http.StatusBadRequest, w.Code, w.Body.String())
+	}
+	var count int
+	if err := db.QueryRow("SELECT COUNT(*) FROM users WHERE username = ?",
+		strings.Repeat("a", store.MaxUsernameLength+1)).Scan(&count); err != nil {
+		t.Fatalf("count users: %v", err)
+	}
+	if count != 0 {
+		t.Error("oversized username must not create an account")
+	}
+}
+
 func TestCreateUser_InvalidRole(t *testing.T) {
 	db, cleanup := testutil.SetupTestDB(t)
 	defer cleanup()

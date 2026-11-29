@@ -10,12 +10,14 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"database/sql"
+	"encoding/hex"
 	"encoding/pem"
 	"fmt"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -1060,4 +1062,126 @@ func TestInitializeAuth_FailsAfterKeyDeletionWithEnvSet(t *testing.T) {
 	if _, err := auth.ValidateToken(preDeletionToken); err == nil {
 		t.Fatal("pre-deletion token must stay invalid after the restart")
 	}
+}
+
+// TestResolveSetupSecret covers the environment override and the generated
+// one-time secret used when no override is supplied.
+func TestResolveSetupSecret(t *testing.T) {
+	t.Run("environment override", func(t *testing.T) {
+		t.Setenv(setupSecretEnvVar, "  operator-provided-secret  ")
+
+		got, err := resolveSetupSecret()
+		if err != nil {
+			t.Fatalf("resolveSetupSecret() failed: %v", err)
+		}
+		if got != "operator-provided-secret" {
+			t.Errorf("resolveSetupSecret() = %q, want trimmed environment value", got)
+		}
+	})
+
+	t.Run("generated one-time secret", func(t *testing.T) {
+		t.Setenv(setupSecretEnvVar, "")
+
+		got, err := resolveSetupSecret()
+		if err != nil {
+			t.Fatalf("resolveSetupSecret() failed: %v", err)
+		}
+		if _, err := hex.DecodeString(got); err != nil {
+			t.Fatalf("generated secret is not hex: %v", err)
+		}
+		if len(got) != 64 {
+			t.Errorf("generated secret length = %d, want 64 hex characters", len(got))
+		}
+
+		second, err := resolveSetupSecret()
+		if err != nil {
+			t.Fatalf("second resolveSetupSecret() failed: %v", err)
+		}
+		if second == got {
+			t.Error("generated setup secrets must not repeat across boots")
+		}
+	})
+}
+
+// TestInitializeSetupSecretOnlyWhileNoUsersExist proves the server publishes a
+// setup secret only for a fresh instance.
+func TestInitializeSetupSecretOnlyWhileNoUsersExist(t *testing.T) {
+	database, cleanup := setupTestMainDB(t)
+	defer cleanup()
+	t.Setenv(setupSecretEnvVar, "")
+
+	ctx := context.Background()
+	users := store.NewUserStore(database)
+
+	secret, err := initializeSetupSecret(ctx, users)
+	if err != nil {
+		t.Fatalf("initializeSetupSecret() failed: %v", err)
+	}
+	if secret == "" {
+		t.Fatal("expected a one-time setup secret while no users exist")
+	}
+
+	if _, err := database.Exec("INSERT INTO users (username, password_hash, role) VALUES (?, ?, ?)",
+		"admin", "bcrypt-hash", "admin"); err != nil {
+		t.Fatalf("insert user: %v", err)
+	}
+
+	secret, err = initializeSetupSecret(ctx, users)
+	if err != nil {
+		t.Fatalf("initializeSetupSecret() with users failed: %v", err)
+	}
+	if secret != "" {
+		t.Errorf("expected no setup secret when users exist, got %q", secret)
+	}
+}
+
+// TestSystemdUnitsSetRestrictiveUMask asserts the checked-in units and the
+// installer-generated server unit all set the documented default umask so
+// files created by the services are not group/world readable.
+func TestSystemdUnitsSetRestrictiveUMask(t *testing.T) {
+	t.Parallel()
+
+	for _, unit := range []string{"runic-server.service", "runic-agent.service"} {
+		t.Run(unit, func(t *testing.T) {
+			t.Parallel()
+
+			data, err := os.ReadFile(filepath.Join("..", "..", "scripts", unit))
+			if err != nil {
+				t.Fatalf("read %s: %v", unit, err)
+			}
+			if !serviceSectionHasDirective(string(data), "UMask=0077") {
+				t.Errorf("%s is missing UMask=0077 in [Service]", unit)
+			}
+		})
+	}
+
+	t.Run("installer server unit", func(t *testing.T) {
+		t.Parallel()
+
+		data, err := os.ReadFile(filepath.Join("..", "..", "scripts", "install-server.sh"))
+		if err != nil {
+			t.Fatalf("read install-server.sh: %v", err)
+		}
+		if !strings.Contains(string(data), "UMask=0077") {
+			t.Error("install-server.sh no longer generates a server unit with UMask=0077")
+		}
+	})
+}
+
+// serviceSectionHasDirective reports whether a systemd unit contains the exact
+// directive inside its [Service] section.
+func serviceSectionHasDirective(unit, directive string) bool {
+	inService := false
+	for _, raw := range strings.Split(unit, "\n") {
+		line := strings.TrimSpace(raw)
+		switch {
+		case line == "[Service]":
+			inService = true
+		case strings.HasPrefix(line, "["):
+			inService = false
+		case inService && line == directive:
+			return true
+		}
+	}
+	return false
 }

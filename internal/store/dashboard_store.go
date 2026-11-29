@@ -87,8 +87,8 @@ type FirewallLogEntry struct {
 // InsertFirewallLog inserts a single firewall log entry into the logs database.
 // The timestamp is normalized to canonical UTC (common.FirewallTimestampLayout)
 // at this persistence boundary so every row is comparable with the TEXT window
-// bounds used by alert, dashboard, filter, and retention queries; unparseable
-// or empty timestamps are rejected rather than stored.
+// bounds used by alert, dashboard, filter, and retention queries; unparseable,
+// empty, or implausibly future timestamps are rejected rather than stored.
 func (s *DashboardStore) InsertFirewallLog(ctx context.Context, entry *FirewallLogEntry) error {
 	if s.logsDB == nil {
 		return fmt.Errorf("logs database not configured")

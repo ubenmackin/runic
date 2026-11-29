@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -518,5 +519,67 @@ func TestMiddlewarePreservesProxyBucketing(t *testing.T) {
 	handler.ServeHTTP(rr2, req2)
 	if rr2.Code != http.StatusTooManyRequests {
 		t.Errorf("second request with same XFF: got status %d, want %d", rr2.Code, http.StatusTooManyRequests)
+	}
+}
+
+func TestCheckCapsOversizedKey(t *testing.T) {
+	rl := NewRateLimiter(2, time.Minute)
+	defer rl.Stop()
+
+	oversized := strings.Repeat("x", 1<<20)
+	if err := rl.Check(oversized); err != nil {
+		t.Fatalf("first check: %v", err)
+	}
+	if err := rl.Check(oversized); err != nil {
+		t.Fatalf("second check: %v", err)
+	}
+	if err := rl.Check(oversized); err == nil {
+		t.Fatal("expected the third oversized-key request to be limited")
+	}
+
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	if len(rl.requests) != 1 {
+		t.Fatalf("oversized keys produced %d map entries, want 1", len(rl.requests))
+	}
+	for key := range rl.requests {
+		if len(key) > maxRateLimitKeyLength {
+			t.Fatalf("stored key length = %d, want <= %d", len(key), maxRateLimitKeyLength)
+		}
+	}
+}
+
+func TestMiddlewareCapsOversizedXFFKey(t *testing.T) {
+	rl := NewRateLimiter(2, time.Minute)
+	defer rl.Stop()
+
+	handler := rl.Middleware(okHandler())
+	oversized := strings.Repeat("y", 1<<20)
+	for i := 0; i < 2; i++ {
+		req := httptest.NewRequest("GET", "/test", nil)
+		req.RemoteAddr = "10.0.0.1:12345"
+		req.Header.Set("X-Forwarded-For", oversized)
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("request %d: got status %d, want %d", i+1, rr.Code, http.StatusOK)
+		}
+	}
+
+	req := httptest.NewRequest("GET", "/test", nil)
+	req.RemoteAddr = "10.0.0.1:12345"
+	req.Header.Set("X-Forwarded-For", oversized)
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+	if rr.Code != http.StatusTooManyRequests {
+		t.Fatalf("oversized XFF: got status %d, want %d", rr.Code, http.StatusTooManyRequests)
+	}
+
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	for key := range rl.requests {
+		if len(key) > maxRateLimitKeyLength {
+			t.Fatalf("stored key length = %d, want <= %d", len(key), maxRateLimitKeyLength)
+		}
 	}
 }

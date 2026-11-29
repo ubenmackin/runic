@@ -24,6 +24,15 @@ function createWrapper() {
 
 function renderWithProviders(ui) { return render(ui, { wrapper: createWrapper() }) }
 
+function mockSetupFetch({ ok = true, error = null } = {}) {
+  const fetchMock = vi.fn().mockResolvedValue({
+    ok,
+    json: async () => (error ? { error } : {}),
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  return fetchMock
+}
+
 describe('Login Page', () => {
   const originalState = useAuthStore.getState()
 
@@ -32,9 +41,13 @@ describe('Login Page', () => {
     useAuthStore.setState({ isAuthenticated: false, username: null, role: null })
     mockUseSetup.mockReturnValue({ needsSetup: false, loading: false })
     apiClient.api.post.mockRejectedValue(new Error('Unexpected mock call'))
+    mockSetupFetch()
   })
 
-  afterEach(() => { useAuthStore.setState(originalState) })
+  afterEach(() => {
+    useAuthStore.setState(originalState)
+    vi.unstubAllGlobals()
+  })
 
   test('renders sign-in form by default', () => {
     renderWithProviders(<Login />)
@@ -50,12 +63,13 @@ describe('Login Page', () => {
     expect(screen.getByRole('button', { name: 'Create Account' })).toBeInTheDocument()
   })
 
-  test('shows confirm password field in setup mode', () => {
+  test('shows confirm password and setup secret fields in setup mode', () => {
     mockUseSetup.mockReturnValue({ needsSetup: true, loading: false })
     renderWithProviders(<Login />)
     expect(screen.getByText('Confirm Password')).toBeInTheDocument()
-    // Should have 2 password inputs (password + confirm)
-    expect(document.querySelectorAll('input[type="password"]')).toHaveLength(2)
+    expect(screen.getByText('Setup Secret')).toBeInTheDocument()
+    // Password, confirm password, and the one-time setup secret.
+    expect(document.querySelectorAll('input[type="password"]')).toHaveLength(3)
   })
 
   test('has only one password input in login mode', () => {
@@ -100,8 +114,8 @@ describe('Login Page', () => {
     expect(await screen.findByTestId('inline-error')).toHaveTextContent('Invalid credentials')
   })
 
-  test('submits setup form with matching passwords', async () => {
-    apiClient.api.post.mockResolvedValue({})
+  test('submits setup form with matching passwords and the setup secret header', async () => {
+    const fetchMock = mockSetupFetch()
     useAuthStore.setState({ isAuthenticated: true, username: 'admin', role: 'admin' })
     const user = userEvent.setup()
 
@@ -112,9 +126,15 @@ describe('Login Page', () => {
     const pwInputs = document.querySelectorAll('input[type="password"]')
     await user.type(pwInputs[0], 'password123')
     await user.type(pwInputs[1], 'password123')
+    await user.type(pwInputs[2], 'journal-secret')
     await user.click(screen.getByRole('button', { name: 'Create Account' }))
 
-    expect(apiClient.api.post).toHaveBeenCalledWith('/setup', { username: 'admin', password: 'password123' })
+    expect(fetchMock).toHaveBeenCalledWith('/api/v1/setup', expect.objectContaining({
+      method: 'POST',
+      credentials: 'include',
+      headers: expect.objectContaining({ 'X-Runic-Setup-Secret': 'journal-secret' }),
+      body: JSON.stringify({ username: 'admin', password: 'password123' }),
+    }))
   })
 
   test('shows error when passwords do not match in setup mode', async () => {
@@ -126,13 +146,14 @@ describe('Login Page', () => {
     const pwInputs = document.querySelectorAll('input[type="password"]')
     await user.type(pwInputs[0], 'password123')
     await user.type(pwInputs[1], 'different')
+    await user.type(pwInputs[2], 'journal-secret')
     await user.click(screen.getByRole('button', { name: 'Create Account' }))
 
     expect(await screen.findByTestId('inline-error')).toHaveTextContent('Passwords do not match')
   })
 
   test('shows setup-completed error and switches to login mode', async () => {
-    apiClient.api.post.mockRejectedValue(new Error('Setup already completed'))
+    mockSetupFetch({ ok: false, error: 'Setup already completed' })
     const user = userEvent.setup()
     mockUseSetup.mockReturnValue({ needsSetup: true, loading: false })
     renderWithProviders(<Login />)
@@ -141,6 +162,7 @@ describe('Login Page', () => {
     const pwInputs = document.querySelectorAll('input[type="password"]')
     await user.type(pwInputs[0], 'password123')
     await user.type(pwInputs[1], 'password123')
+    await user.type(pwInputs[2], 'journal-secret')
     await user.click(screen.getByRole('button', { name: 'Create Account' }))
 
     expect(await screen.findByTestId('inline-error')).toHaveTextContent('Setup already completed')

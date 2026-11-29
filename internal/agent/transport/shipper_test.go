@@ -121,8 +121,11 @@ func TestParseLogLine_SyslogTimestampSpacePaddedDay(t *testing.T) {
 			}
 
 			// The prefix must be accepted by the shared owner so SubmitLogs
-			// does not drop traditional-syslog events on days 1-9.
-			if _, err := common.NormalizeFirewallTimestamp(ev.Timestamp, time.Now()); err != nil {
+			// does not drop traditional-syslog events on days 1-9. Use a fixed
+			// clock after the prefix so the test does not depend on the
+			// calendar day or time of day it runs.
+			fixedNow := time.Date(2026, time.January, 5, 13, 0, 0, 0, time.UTC)
+			if _, err := common.NormalizeFirewallTimestamp(ev.Timestamp, fixedNow); err != nil {
 				t.Errorf("expected timestamp %q to normalize, got error: %v", ev.Timestamp, err)
 			}
 		})

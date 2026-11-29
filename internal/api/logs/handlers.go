@@ -66,7 +66,15 @@ func MakeLogsStreamHandler(hub *Hub, tokenStore TokenRevoker) http.HandlerFunc {
 		// weaken JWT verification. Only access tokens authenticate the
 		// stream: a refresh token (or an empty/unknown token type) falls
 		// through to the PAT check and is rejected.
+		//
+		// The stream keeps a revalidation closure so every delivered event and
+		// the periodic write-pump tick re-check the credential against live
+		// state. That closes an already-open stream after logout (jti
+		// revocation), user deletion, a password change (token-version bump), a
+		// role change, or a revoked/stale PAT.
 		authenticated := false
+		streamRole := ""
+		var revalidate func(context.Context) bool
 		if claims, err := auth.ValidateToken(tokenStr); err == nil && claims != nil && claims.TokenType == auth.TokenTypeAccess && tokenStore != nil {
 			revCtx, cancel := context.WithTimeout(r.Context(), constants.RevocationCheckTimeout)
 			revoked, err := tokenStore.IsTokenRevoked(revCtx, claims.UniqueID)
@@ -76,9 +84,26 @@ func MakeLogsStreamHandler(hub *Hub, tokenStore TokenRevoker) http.HandlerFunc {
 				return
 			}
 			authenticated = true
+			streamRole = claims.Role
+			// Prefer the live role set by auth.Middleware (the route is on the
+			// protected subrouter) so a session whose role changed before the
+			// connection is authorized with that live role; the embedded role
+			// is only a fallback for direct handler tests.
+			if liveRole := auth.RoleFromContext(r.Context()); liveRole != "" {
+				streamRole = liveRole
+			}
+			revalidate = func(ctx context.Context) bool {
+				liveRole, ok := auth.RevalidateSession(ctx, claims)
+				return ok && liveRole == streamRole
+			}
 		} else if patToken := auth.ExtractBearerToken(r.Header.Get("Authorization")); patToken != "" {
-			if _, _, _, ok := auth.AuthenticatePATToken(r, patToken); ok {
+			if _, role, _, ok := auth.AuthenticatePATToken(r, patToken); ok {
 				authenticated = true
+				streamRole = role
+				revalidate = func(ctx context.Context) bool {
+					_, liveRole, _, ok := auth.RevalidatePATToken(ctx, patToken)
+					return ok && liveRole == streamRole
+				}
 			}
 		}
 		if !authenticated {
@@ -95,9 +120,10 @@ func MakeLogsStreamHandler(hub *Hub, tokenStore TokenRevoker) http.HandlerFunc {
 		peerIDStr := r.URL.Query().Get("peer_id")
 
 		client := &Client{
-			hub:  hub,
-			conn: conn,
-			send: make(chan []byte, 256),
+			hub:        hub,
+			conn:       conn,
+			send:       make(chan []byte, 256),
+			revalidate: revalidate,
 			filter: LogFilter{
 				PeerID: peerIDStr,
 				Action: r.URL.Query().Get("action"),

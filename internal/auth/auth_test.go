@@ -2,9 +2,12 @@ package auth
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"runic/internal/db"
 	"runic/internal/store"
 	"runic/internal/testutil"
 	"strings"
@@ -21,6 +24,36 @@ func TestMain(m *testing.M) {
 	JwtKey = []byte("auth-package-test-signing-key-0123456789")
 	JwtKeyMu.Unlock()
 	os.Exit(m.Run())
+}
+
+// failingSettingsQuerier wraps a Querier and injects failures for
+// system_config writes so signing-key persistence failures can be exercised
+// without a real database fault.
+type failingSettingsQuerier struct {
+	db.Querier
+	setKey  string
+	failSet bool
+	failDel bool
+	setErr  error
+	delErr  error
+}
+
+func (f *failingSettingsQuerier) ExecContext(ctx context.Context, query string, args ...interface{}) (sql.Result, error) {
+	switch {
+	case f.failSet && strings.HasPrefix(query, "INSERT OR REPLACE INTO system_config"):
+		if f.setKey == "" || (len(args) > 0 && args[0] == f.setKey) {
+			if f.setErr == nil {
+				return nil, errors.New("injected system_config set failure")
+			}
+			return nil, f.setErr
+		}
+	case f.failDel && strings.HasPrefix(query, "DELETE FROM system_config"):
+		if f.delErr == nil {
+			return nil, errors.New("injected system_config delete failure")
+		}
+		return nil, f.delErr
+	}
+	return f.Querier.ExecContext(ctx, query, args...)
 }
 
 func TestGenerateToken(t *testing.T) {
@@ -950,6 +983,172 @@ func TestClearJwtPrevKeyRejectsPreRotationToken(t *testing.T) {
 	}
 }
 
+// TestRotateJwtKey_PersistFailureLeavesMemoryUnchanged proves a failed
+// settings write does not advance the in-memory key pair: memory must keep
+// validating exactly what storage still holds so a restart cannot silently
+// change the accepted signing keys.
+func TestRotateJwtKey_PersistFailureLeavesMemoryUnchanged(t *testing.T) {
+	database, cleanup := testutil.SetupTestDB(t)
+	defer cleanup()
+
+	const originalSecret = "persist-failure-original-key"
+	const newSecret = "persist-failure-new-key"
+
+	JwtKeyMu.Lock()
+	previousKey := JwtKey
+	previousPrevKey := JwtPrevKey
+	JwtKey = []byte(originalSecret)
+	JwtPrevKey = nil
+	JwtKeyMu.Unlock()
+	defer func() {
+		JwtKeyMu.Lock()
+		JwtKey = previousKey
+		JwtPrevKey = previousPrevKey
+		JwtKeyMu.Unlock()
+	}()
+
+	SetSettingsStore(store.NewSettingsStore(&failingSettingsQuerier{Querier: database, failSet: true}, nil))
+	defer SetSettingsStore(nil)
+
+	if err := RotateJwtKey(context.Background(), []byte(newSecret)); err == nil {
+		t.Fatal("expected RotateJwtKey to fail when the settings write fails")
+	}
+
+	JwtKeyMu.RLock()
+	currentKey := string(JwtKey)
+	currentPrevKey := string(JwtPrevKey)
+	JwtKeyMu.RUnlock()
+	if currentKey != originalSecret {
+		t.Errorf("in-memory signing key = %q after failed rotation, want unchanged %q", currentKey, originalSecret)
+	}
+	if currentPrevKey != "" {
+		t.Errorf("in-memory previous key = %q after failed rotation, want empty", currentPrevKey)
+	}
+
+	var stored string
+	err := database.QueryRow("SELECT value FROM system_config WHERE key = ?", "jwt_secret").Scan(&stored)
+	if !errors.Is(err, sql.ErrNoRows) {
+		t.Errorf("jwt_secret stored after failed rotation = %q (err %v), want no row", stored, err)
+	}
+}
+
+// TestRotateJwtKey_SecondWriteFailureLeavesMemoryUnchanged covers the
+// two-write sequence: the rotation-window key is persisted first and the new
+// primary key second. If the primary write fails, memory must not switch to a
+// key that is not the persisted primary.
+func TestRotateJwtKey_SecondWriteFailureLeavesMemoryUnchanged(t *testing.T) {
+	database, cleanup := testutil.SetupTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	const originalSecret = "second-write-original-key"
+	const newSecret = "second-write-new-key"
+
+	settings := store.NewSettingsStore(database, nil)
+	if err := settings.SetSystemConfig(ctx, "jwt_secret", originalSecret); err != nil {
+		t.Fatalf("seed jwt_secret: %v", err)
+	}
+
+	JwtKeyMu.Lock()
+	previousKey := JwtKey
+	previousPrevKey := JwtPrevKey
+	JwtKey = []byte(originalSecret)
+	JwtPrevKey = nil
+	JwtKeyMu.Unlock()
+	defer func() {
+		JwtKeyMu.Lock()
+		JwtKey = previousKey
+		JwtPrevKey = previousPrevKey
+		JwtKeyMu.Unlock()
+	}()
+
+	SetSettingsStore(store.NewSettingsStore(&failingSettingsQuerier{
+		Querier: database,
+		failSet: true,
+		setKey:  "jwt_secret",
+	}, nil))
+	defer SetSettingsStore(nil)
+
+	if err := RotateJwtKey(ctx, []byte(newSecret)); err == nil {
+		t.Fatal("expected RotateJwtKey to fail when the primary key write fails")
+	}
+
+	JwtKeyMu.RLock()
+	currentKey := string(JwtKey)
+	currentPrevKey := string(JwtPrevKey)
+	JwtKeyMu.RUnlock()
+	if currentKey != originalSecret {
+		t.Errorf("in-memory signing key = %q after failed rotation, want unchanged %q", currentKey, originalSecret)
+	}
+	if currentPrevKey != "" {
+		t.Errorf("in-memory previous key = %q after failed rotation, want empty", currentPrevKey)
+	}
+
+	var stored string
+	if err := database.QueryRow("SELECT value FROM system_config WHERE key = ?", "jwt_secret").Scan(&stored); err != nil {
+		t.Fatalf("read persisted jwt_secret: %v", err)
+	}
+	if stored != originalSecret {
+		t.Errorf("persisted jwt_secret = %q after failed rotation, want unchanged %q", stored, originalSecret)
+	}
+}
+
+// TestClearJwtPrevKey_DeleteFailureLeavesMemoryUnchanged pins the failure
+// ordering: a failed delete must not clear the in-memory previous key, because
+// a restart reloads the still-persisted key and would otherwise revive tokens
+// the running process already rejected.
+func TestClearJwtPrevKey_DeleteFailureLeavesMemoryUnchanged(t *testing.T) {
+	database, cleanup := testutil.SetupTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	const currentSecret = "clear-failure-current-key"
+	const previousSecret = "clear-failure-previous-key"
+
+	settings := store.NewSettingsStore(database, nil)
+	if err := settings.SetSystemConfig(ctx, "jwt_secret", currentSecret); err != nil {
+		t.Fatalf("seed jwt_secret: %v", err)
+	}
+	if err := settings.SetSystemConfig(ctx, "jwt_prev_secret", previousSecret); err != nil {
+		t.Fatalf("seed jwt_prev_secret: %v", err)
+	}
+
+	JwtKeyMu.Lock()
+	previousKey := JwtKey
+	previousPrevKey := JwtPrevKey
+	JwtKey = []byte(currentSecret)
+	JwtPrevKey = []byte(previousSecret)
+	JwtKeyMu.Unlock()
+	defer func() {
+		JwtKeyMu.Lock()
+		JwtKey = previousKey
+		JwtPrevKey = previousPrevKey
+		JwtKeyMu.Unlock()
+	}()
+
+	SetSettingsStore(store.NewSettingsStore(&failingSettingsQuerier{Querier: database, failDel: true}, nil))
+	defer SetSettingsStore(nil)
+
+	if err := ClearJwtPrevKey(ctx); err == nil {
+		t.Fatal("expected ClearJwtPrevKey to fail when the settings delete fails")
+	}
+
+	JwtKeyMu.RLock()
+	currentPrevKey := string(JwtPrevKey)
+	JwtKeyMu.RUnlock()
+	if currentPrevKey != previousSecret {
+		t.Errorf("in-memory previous key = %q after failed delete, want unchanged %q", currentPrevKey, previousSecret)
+	}
+
+	var stored string
+	if err := database.QueryRow("SELECT value FROM system_config WHERE key = ?", "jwt_prev_secret").Scan(&stored); err != nil {
+		t.Fatalf("read persisted jwt_prev_secret: %v", err)
+	}
+	if stored != previousSecret {
+		t.Errorf("persisted jwt_prev_secret = %q after failed delete, want unchanged %q", stored, previousSecret)
+	}
+}
+
 func TestTokenRevocation(t *testing.T) {
 	db, cleanup := testutil.SetupTestDB(t)
 	defer cleanup()
@@ -1047,6 +1246,62 @@ func TestMiddlewareCookie(t *testing.T) {
 	})
 }
 
+// TestMiddlewareUsesLiveRoleAfterDemotion proves a JWT-embedded admin role
+// cannot outlive a role demotion: the middleware must authorize with the live
+// user row, so an admin-only check rejects the same token once the user is a
+// viewer.
+func TestMiddlewareUsesLiveRoleAfterDemotion(t *testing.T) {
+	db, cleanup := testutil.SetupTestDB(t)
+	defer cleanup()
+	SetTokenStore(store.NewTokenStore(db))
+	SetSessionUserStore(store.NewUserStore(db))
+	t.Cleanup(func() { SetSessionUserStore(nil) })
+
+	const username = "demoteduser"
+	result, err := db.Exec(
+		"INSERT INTO users (username, password_hash, role) VALUES (?, ?, ?)",
+		username, "bcrypt_hash", "admin")
+	if err != nil {
+		t.Fatalf("insert user: %v", err)
+	}
+	userID, err := result.LastInsertId()
+	if err != nil {
+		t.Fatalf("read user id: %v", err)
+	}
+
+	token, err := GenerateTokenWithIdentity(username, "admin", TokenTypeAccess, int(userID), 1, time.Hour)
+	if err != nil {
+		t.Fatalf("GenerateTokenWithIdentity failed: %v", err)
+	}
+
+	var authorizedRole string
+	adminOnly := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		authorizedRole = RoleFromContext(r.Context())
+		if authorizedRole != "admin" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	handler := Middleware(adminOnly)
+
+	if w := serveBearerToken(handler, token); w.Code != http.StatusOK {
+		t.Fatalf("pre-demotion admin request: expected status %d, got %d: %s", http.StatusOK, w.Code, w.Body.String())
+	}
+
+	if _, err := db.Exec("UPDATE users SET role = 'viewer' WHERE username = ?", username); err != nil {
+		t.Fatalf("demote user: %v", err)
+	}
+
+	w := serveBearerToken(handler, token)
+	if w.Code != http.StatusForbidden {
+		t.Errorf("post-demotion admin-only request: expected status %d, got %d: %s", http.StatusForbidden, w.Code, w.Body.String())
+	}
+	if authorizedRole != "viewer" {
+		t.Errorf("expected request role %q after demotion, got %q", "viewer", authorizedRole)
+	}
+}
+
 func TestMiddlewareRejectsNonAccessTokenTypes(t *testing.T) {
 	db, cleanup := testutil.SetupTestDB(t)
 	defer cleanup()
@@ -1098,6 +1353,107 @@ func TestMiddlewareRejectsNonAccessTokenTypes(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+// TestGenerateTokenWithIdentityEmbedsUserID proves identity-bound tokens carry
+// the immutable users.id claim that the middleware and refresh handler require.
+func TestGenerateTokenWithIdentityEmbedsUserID(t *testing.T) {
+	token, err := GenerateTokenWithIdentity("identity", "editor", TokenTypeAccess, 42, 7, time.Hour)
+	if err != nil {
+		t.Fatalf("GenerateTokenWithIdentity failed: %v", err)
+	}
+
+	claims, err := ValidateToken(token)
+	if err != nil || claims == nil {
+		t.Fatalf("ValidateToken failed: %v", err)
+	}
+	if claims.UserID != 42 {
+		t.Errorf("expected user id 42, got %d", claims.UserID)
+	}
+	if claims.TokenVersion != 7 {
+		t.Errorf("expected token version 7, got %d", claims.TokenVersion)
+	}
+}
+
+// TestMiddlewareRejectsTokenBoundToDifferentUserID proves a JWT minted for one
+// users.id cannot authenticate as another live row with the same username,
+// which is what prevents a re-created username from reviving old sessions.
+func TestMiddlewareRejectsTokenBoundToDifferentUserID(t *testing.T) {
+	db, cleanup := testutil.SetupTestDB(t)
+	defer cleanup()
+	SetTokenStore(store.NewTokenStore(db))
+	SetSessionUserStore(store.NewUserStore(db))
+	t.Cleanup(func() { SetSessionUserStore(nil) })
+
+	const username = "identityuser"
+	result, err := db.Exec(
+		"INSERT INTO users (username, password_hash, role) VALUES (?, ?, ?)",
+		username, "bcrypt_hash", "viewer")
+	if err != nil {
+		t.Fatalf("insert user: %v", err)
+	}
+	liveID, err := result.LastInsertId()
+	if err != nil {
+		t.Fatalf("read live user id: %v", err)
+	}
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	boundToken, err := GenerateTokenWithIdentity(username, "viewer", TokenTypeAccess, int(liveID), 1, time.Hour)
+	if err != nil {
+		t.Fatalf("GenerateTokenWithIdentity failed: %v", err)
+	}
+	if w := serveBearerToken(Middleware(handler), boundToken); w.Code != http.StatusOK {
+		t.Fatalf("expected status %d for the matching user id, got %d: %s", http.StatusOK, w.Code, w.Body.String())
+	}
+
+	mismatchedToken, err := GenerateTokenWithIdentity(username, "viewer", TokenTypeAccess, int(liveID)+1, 1, time.Hour)
+	if err != nil {
+		t.Fatalf("GenerateTokenWithIdentity failed: %v", err)
+	}
+
+	rejectHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("handler must not run for a token bound to a different user id")
+		w.WriteHeader(http.StatusOK)
+	})
+	w := serveBearerToken(Middleware(rejectHandler), mismatchedToken)
+	if w.Code != http.StatusUnauthorized {
+		t.Errorf("expected status %d for a mismatched user id, got %d: %s", http.StatusUnauthorized, w.Code, w.Body.String())
+	}
+}
+
+// TestMiddlewareRejectsVersionedTokenWithoutUserID proves a token carrying a
+// session version but no immutable users.id cannot authenticate, even when the
+// username and version match the live row.
+func TestMiddlewareRejectsVersionedTokenWithoutUserID(t *testing.T) {
+	db, cleanup := testutil.SetupTestDB(t)
+	defer cleanup()
+	SetTokenStore(store.NewTokenStore(db))
+	SetSessionUserStore(store.NewUserStore(db))
+	t.Cleanup(func() { SetSessionUserStore(nil) })
+
+	const username = "missingiduser"
+	if _, err := db.Exec(
+		"INSERT INTO users (username, password_hash, role) VALUES (?, ?, ?)",
+		username, "bcrypt_hash", "viewer"); err != nil {
+		t.Fatalf("insert user: %v", err)
+	}
+
+	token, err := GenerateTokenWithIdentity(username, "viewer", TokenTypeAccess, 0, 1, time.Hour)
+	if err != nil {
+		t.Fatalf("GenerateTokenWithIdentity failed: %v", err)
+	}
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("handler must not run for a versioned token without a user id")
+		w.WriteHeader(http.StatusOK)
+	})
+	w := serveBearerToken(Middleware(handler), token)
+	if w.Code != http.StatusUnauthorized {
+		t.Errorf("expected status %d for a missing user id, got %d: %s", http.StatusUnauthorized, w.Code, w.Body.String())
 	}
 }
 

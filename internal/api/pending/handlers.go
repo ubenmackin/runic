@@ -55,6 +55,7 @@ import (
 	"runic/internal/api/events"
 	"runic/internal/auth"
 	commonutil "runic/internal/common"
+	"runic/internal/common/constants"
 	"runic/internal/common/log"
 	"runic/internal/db"
 	"runic/internal/engine"
@@ -983,20 +984,32 @@ func (h *Handler) HandlePushJobSSE(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Stream events until client disconnects or job completes
-	streamSSEEvents(r.Context(), w, flusher, ch, true)
+	streamSSEEvents(r.Context(), w, flusher, ch, true, auth.RevalidateContext)
 }
 
 // streamSSEEvents reads from an SSE channel and writes each event to the
 // ResponseWriter, flushing after every write. It returns when the context is
-// canceled, the channel is closed, or (if stopOnComplete is true) a complete
-// event is received.
-func streamSSEEvents(ctx context.Context, w http.ResponseWriter, flusher http.Flusher, ch <-chan string, stopOnComplete bool) {
+// canceled, the channel is closed, validate reports the session is no longer
+// valid, or (if stopOnComplete is true) a complete event is received.
+// validate runs on every event and once per keepalive interval so a revoked,
+// deleted, demoted, or expired session cannot keep receiving events through an
+// already-open connection.
+func streamSSEEvents(ctx context.Context, w http.ResponseWriter, flusher http.Flusher, ch <-chan string, stopOnComplete bool, validate func(context.Context) bool) {
+	ticker := time.NewTicker(constants.SSEKeepaliveInterval)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-ticker.C:
+			if validate != nil && !validate(ctx) {
+				return
+			}
 		case event, ok := <-ch:
 			if !ok {
+				return
+			}
+			if validate != nil && !validate(ctx) {
 				return
 			}
 			if _, err := fmt.Fprint(w, event); err != nil {
@@ -1133,6 +1146,8 @@ func (h *Handler) HandleFrontendSSE(w http.ResponseWriter, r *http.Request) {
 	}
 	flusher.Flush()
 
-	// Stream events until client disconnects
-	streamSSEEvents(r.Context(), w, flusher, ch, false)
+	// Stream events until client disconnects. Revalidate the session on every
+	// event and keepalive tick so logout, deletion, password changes, and role
+	// changes close the stream instead of leaving it delivering forever.
+	streamSSEEvents(r.Context(), w, flusher, ch, false, auth.RevalidateContext)
 }

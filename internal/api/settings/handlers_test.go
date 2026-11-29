@@ -781,10 +781,24 @@ func TestUpdateInstanceSettings(t *testing.T) {
 			wantCode: http.StatusBadRequest,
 		},
 		{
-			name:     "SQL injection attempt in query params - should be sanitized",
-			reqBody:  `{"url": "https://example.com/path?q=1'; DROP TABLE system_config; --"}`,
-			wantCode: http.StatusOK,
-			wantURL:  "https://example.com/path?q=1'; DROP TABLE system_config; --",
+			name:     "query string - should be rejected",
+			reqBody:  `{"url": "https://example.com/path?q=1"}`,
+			wantCode: http.StatusBadRequest,
+		},
+		{
+			name:     "userinfo in URL - should be rejected",
+			reqBody:  `{"url": "https://user:pass@example.com"}`,
+			wantCode: http.StatusBadRequest,
+		},
+		{
+			name:     "URL fragment - should be rejected",
+			reqBody:  `{"url": "https://example.com/#settings"}`,
+			wantCode: http.StatusBadRequest,
+		},
+		{
+			name:     "URL without host - should be rejected",
+			reqBody:  `{"url": "https://"}`,
+			wantCode: http.StatusBadRequest,
 		},
 	}
 

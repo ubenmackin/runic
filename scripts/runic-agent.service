@@ -21,6 +21,10 @@ StandardError=journal
 SyslogIdentifier=runic-agent
 
 # Security hardening
+# Files the agent creates (config, cache, backups) hold credentials; 0077 keeps
+# them private to the service user. The firewall log is written by rsyslog/log
+# infrastructure, so this umask does not affect its permissions.
+UMask=0077
 NoNewPrivileges=false
 PrivateTmp=true
 ProtectHome=true

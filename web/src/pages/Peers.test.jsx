@@ -616,4 +616,36 @@ describe('Peers Page', () => {
       })
     })
   })
+
+  describe('Agent Install Command', () => {
+    test('generated install command reads the token securely instead of embedding it', async () => {
+      const fullToken = 'full-registration-token-abc123'
+      apiClient.api.post.mockResolvedValueOnce({ full_token: fullToken, description: 'Test token' })
+
+      const user = userEvent.setup()
+      renderWithProviders(<Peers />)
+
+      await waitFor(() => {
+        const tbody = getDesktopTableBody()
+        expect(tbody).toBeInTheDocument()
+        expect(within(tbody).getByText('server-alpha')).toBeInTheDocument()
+      })
+
+      await user.click(screen.getByRole('button', { name: /New Peer/ }))
+      await waitFor(() => {
+        expect(screen.getByText('Generate New Token')).toBeInTheDocument()
+      })
+      await user.click(screen.getByText('Generate New Token'))
+
+      await waitFor(() => {
+        expect(document.querySelector('pre code')).toBeInTheDocument()
+      })
+
+      const command = document.querySelector('pre code')
+      expect(command.textContent).toContain('read -rs RUNIC_REGISTRATION_TOKEN')
+      expect(command.textContent).toContain('export RUNIC_REGISTRATION_TOKEN')
+      expect(command.textContent).toContain('sudo -E bash -s --')
+      expect(command.textContent).not.toContain(fullToken)
+    })
+  })
 })

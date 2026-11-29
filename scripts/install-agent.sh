@@ -76,11 +76,47 @@ else
 fi
 
 CONTROL_PLANE_URL="${1:-}"
-REGISTRATION_TOKEN="${2:-}"
+REGISTRATION_TOKEN="${RUNIC_REGISTRATION_TOKEN:-}"
+# Drop the source variable so child processes never inherit the token through
+# their environment; the value is kept only in the unexported shell variable.
+unset RUNIC_REGISTRATION_TOKEN
 if [ -z "$CONTROL_PLANE_URL" ]; then
-    echo "Usage: install-agent.sh <control-plane-url> <registration-token>"
-    echo "Example: install-agent.sh https://runic.home.lan:60443 my-token-abc123"
+    echo "Usage: install-agent.sh <control-plane-url>"
+    echo "Example: install-agent.sh https://runic.home.lan:60443"
+    echo ""
+    echo "The registration token is never accepted as a command-line argument."
+    echo "Provide it through the RUNIC_REGISTRATION_TOKEN environment variable"
+    echo "or enter it at the interactive prompt."
     exit 1
+fi
+
+# The registration token, agent JWT, HMAC key, and downloaded binary all cross
+# this connection, so a non-TLS control plane URL is rejected before any
+# credential is read or transmitted.
+case "$CONTROL_PLANE_URL" in
+    https://?*) ;;
+    *)
+        echo "Error: control plane URL must use https:// (got: ${CONTROL_PLANE_URL})" >&2
+        echo "Plain HTTP would expose the registration token and agent credentials in transit." >&2
+        exit 1
+        ;;
+esac
+
+# A second positional argument used to carry the registration token. Reject
+# it instead of silently ignoring it so the token never reaches argv.
+if [ "$#" -gt 1 ]; then
+    echo "Error: unexpected argument(s); the registration token must not be passed on the command line." >&2
+    echo "Set RUNIC_REGISTRATION_TOKEN or run interactively to enter it securely." >&2
+    exit 1
+fi
+
+# Read a first-time registration token from the controlling terminal with
+# read -rs: it is never echoed, never part of argv, and never stored in shell
+# history. Existing installs keep their config and need no token.
+if [ -z "$REGISTRATION_TOKEN" ] && [ ! -f /etc/runic-agent/config.json ] && [ -r /dev/tty ]; then
+    printf 'Registration token (leave empty to skip): ' > /dev/tty || true
+    IFS= read -rs REGISTRATION_TOKEN < /dev/tty || true
+    printf '\n' > /dev/tty || true
 fi
 
 BINARY_URL="${CONTROL_PLANE_URL}/downloads/runic-agent-${AGENT_ARCH}"
@@ -98,7 +134,7 @@ exec > >(tee -a "$LOG_FILE") 2>&1
 
 echo "Downloading runic-agent for ${AGENT_ARCH}..."
 echo "[$(date '+%Y-%m-%d %H:%M:%S')] Step: Downloading binary from $BINARY_URL"
-curl -fsSL -o "$TMP_BINARY" "$BINARY_URL"
+curl -fsSL --proto '=https' --proto-redir '=https' -o "$TMP_BINARY" "$BINARY_URL"
 chmod +x "$TMP_BINARY" || { echo "Error: Failed to make binary executable"; rm -f "$TMP_BINARY"; exit 1; }
 
 # Verify download succeeded
@@ -109,7 +145,7 @@ fi
 
 # Download service file
 echo "Downloading runic-agent service file..."
-curl -fsSL -o "$TMP_SERVICE" \
+curl -fsSL --proto '=https' --proto-redir '=https' -o "$TMP_SERVICE" \
 	"${CONTROL_PLANE_URL}/downloads/runic-agent.service"
 
 # Verify service file download

@@ -3,12 +3,14 @@ package auth
 
 import (
 	"context"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -30,6 +32,25 @@ import (
 // password is typically <100 bytes) and well below the limit at which
 // pathological clients can pin server resources.
 const maxRequestBodyBytes = 1 << 20
+
+// maxUsernameLength caps a login or setup username to the same DNS-name
+// maximum enforced by account creation (store.MaxUsernameLength). Account
+// creation stores trimmed names, so a request outside the 1-253 byte range can
+// never match a user and must not be used to key the failure store or be
+// echoed into logs.
+const maxUsernameLength = store.MaxUsernameLength
+
+// dummyPasswordHash is a valid bcrypt hash at the production cost (12). The
+// login handler compares the submitted password against it when the username
+// does not exist so an unknown-user response takes the same bcrypt time as a
+// known-user password failure; without it, response timing enumerates accounts.
+const dummyPasswordHash = "$2a$12$abcdefghijklmnopqrstuuabcdefghijklmnopqrstuvwxyz01234"
+
+// SetupSecretHeader carries the out-of-band secret that proves a first-run
+// setup caller can see the server journal. The TCP peer address alone cannot
+// prove this: a reverse proxy running on the server host also connects from
+// loopback.
+const SetupSecretHeader = "X-Runic-Setup-Secret"
 
 // credentialsRequest is the request body shared by the setup and login
 // endpoints. Both endpoints accept only a username and password, so a single
@@ -56,14 +77,49 @@ type UserStore interface {
 	GetUserByUsername(ctx context.Context, username string) (models.UserRow, error)
 }
 
-type Handler struct {
-	UserStore  UserStore
-	TokenStore *store.TokenStore // For token revocation checks
-	DBBeginner db.Beginner       // For transaction support in HandleSetupPOST
+// TokenStore is the token-revocation subset of *store.TokenStore used by the
+// auth handlers. It is an interface so the fail-closed logout and refresh
+// paths can be exercised against a store that returns write errors.
+type TokenStore interface {
+	RevokeToken(ctx context.Context, uniqueID string, expiresAt time.Time, tokenType string) error
+	IsTokenRevoked(ctx context.Context, uniqueID string) (bool, error)
+	CleanupExpiredTokens(ctx context.Context) error
 }
 
-func NewHandler(userStore UserStore, tokenStore *store.TokenStore, dbBeginner db.Beginner) *Handler {
+type Handler struct {
+	UserStore UserStore
+	// TokenStore records and checks token revocations.
+	TokenStore TokenStore
+	// DBBeginner supports transactions in HandleSetupPOST.
+	DBBeginner db.Beginner
+	// SetupSecret is the one-time secret required to create the first
+	// administrator. It is printed to the server journal (or supplied through
+	// the environment) so that a same-host reverse proxy cannot claim the
+	// bootstrap administrator merely by connecting from loopback. An empty
+	// value disables first-run setup.
+	SetupSecret string
+}
+
+func NewHandler(userStore UserStore, tokenStore TokenStore, dbBeginner db.Beginner) *Handler {
 	return &Handler{UserStore: userStore, TokenStore: tokenStore, DBBeginner: dbBeginner}
+}
+
+// normalizeUsername trims surrounding whitespace and enforces the shared
+// 1-maxUsernameLength policy. Account creation stores trimmed names, so an
+// unnormalized request can never match a user and must be rejected before it
+// keys the failure store.
+func normalizeUsername(raw string) (string, bool) {
+	username := strings.TrimSpace(raw)
+	if username == "" || len(username) > maxUsernameLength {
+		return "", false
+	}
+	return username, true
+}
+
+// runDummyPasswordComparison performs the same bcrypt work as a real password
+// check so an unknown-user login cannot be distinguished by response timing.
+func runDummyPasswordComparison(password []byte) {
+	_ = bcrypt.CompareHashAndPassword([]byte(dummyPasswordHash), password)
 }
 
 // getIsProduction returns whether the app is running in production mode.
@@ -96,9 +152,11 @@ func setAuthCookies(w http.ResponseWriter, access, refresh string) {
 	// drop the old value instead of sending it alongside the new one. The
 	// access token cookie uses SameSite=Strict to defend against CSRF on
 	// state-changing API requests. The refresh token cookie keeps SameSite=Lax
-	// because the refresh endpoint is reachable cross-tab and the refresh
-	// token is opaque (no JWT claims) — a full double-submit / token-binding
-	// scheme is out of scope here.
+	// because the refresh endpoint is reached cross-tab. The refresh value is a
+	// signed JWT carrying unique_id, exp, token_type, users.id, and
+	// token_version; refresh validates those claims against the live user row
+	// and rotates by revoking the old unique_id, so the cookie's safety rests on
+	// HttpOnly plus that server-side binding rather than on an opaque value.
 	expireRefreshCookieAtPath(w, legacyRefreshTokenCookiePath)
 	http.SetCookie(w, &http.Cookie{
 		Name:     "runic_access_token",
@@ -171,12 +229,44 @@ func isLoopbackRemote(r *http.Request) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+// proxyHeadersPresent reports whether an upstream proxy added forwarding
+// headers. A same-host reverse proxy reaches the server from loopback, so these
+// headers are the only signal that the caller may not be a local operator.
+func proxyHeadersPresent(r *http.Request) bool {
+	return r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("X-Real-IP") != ""
+}
+
+// setupSecretMatches compares the presented first-run setup secret in constant
+// time. An unconfigured secret never matches so first-run setup fails closed.
+func (h *Handler) setupSecretMatches(r *http.Request) bool {
+	if h.SetupSecret == "" {
+		return false
+	}
+	presented := []byte(r.Header.Get(SetupSecretHeader))
+	return subtle.ConstantTimeCompare(presented, []byte(h.SetupSecret)) == 1
+}
+
 // HandleSetupPOST handles the initial setup. Returns 403 if users already exist.
 func (h *Handler) HandleSetupPOST(w http.ResponseWriter, r *http.Request) {
 	if h.UserStore == nil {
 		common.RespondError(w, http.StatusInternalServerError, "database not initialized")
 		return
 	}
+
+	// Setup is a browser form endpoint; reject cross-site submissions so a
+	// foreign page cannot bootstrap or reconfigure the instance with the
+	// victim's browser. Non-browser clients without Origin/Referer pass.
+	if !common.SameOriginRequest(r) {
+		common.RespondError(w, http.StatusForbidden, "invalid request origin")
+		return
+	}
+
+	// Record whether an upstream proxy forwarded this request before removing
+	// the spoofable headers: the handler needs the signal, but downstream
+	// request logging must observe the true TCP peer.
+	proxied := proxyHeadersPresent(r)
+	r.Header.Del("X-Forwarded-For")
+	r.Header.Del("X-Real-IP")
 
 	// Rate limit check keyed on RemoteAddrIP (TCP peer, port-stripped) to
 	// prevent enumeration/abuse. X-Forwarded-For/X-Real-IP are ignored so
@@ -201,6 +291,12 @@ func (h *Handler) HandleSetupPOST(w http.ResponseWriter, r *http.Request) {
 		common.RespondError(w, http.StatusBadRequest, "username and password are required")
 		return
 	}
+	username, ok := normalizeUsername(body.Username)
+	if !ok {
+		common.RespondError(w, http.StatusBadRequest, "invalid username")
+		return
+	}
+	body.Username = username
 	// bcrypt silently truncates input above 72 bytes; rejecting explicitly is
 	// cheaper and avoids a misleading hash that does not match the password
 	// the user actually submitted.
@@ -213,18 +309,27 @@ func (h *Handler) HandleSetupPOST(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	// Before the first user exists, a single unauthenticated POST here mints a
-	// full administrator. Reject non-loopback callers so a remote attacker
-	// racing the operator to the endpoint cannot claim the instance. Once an
-	// account exists the transaction below rejects setup regardless of origin.
-	if !isLoopbackRemote(r) {
+	// full administrator. Requiring loopback is not enough: a reverse proxy on
+	// the same host also connects from loopback. The caller must additionally
+	// present the one-time setup secret printed to the server journal at boot.
+	// Requests carrying proxy forwarding headers are rejected unless that
+	// secret matches, so a proxied bootstrap attempt cannot claim the instance.
+	// Once an account exists the transaction below rejects setup regardless of
+	// origin or secret.
+	if !isLoopbackRemote(r) || !h.setupSecretMatches(r) {
 		count, err := h.UserStore.CountUsers(ctx)
 		if err != nil {
 			common.RespondError(w, http.StatusInternalServerError, "failed to check setup status")
 			return
 		}
 		if count == 0 {
-			log.WarnContext(ctx, "setup rejected from non-loopback caller before first user", "remote_addr", common.RemoteAddrIP(r))
-			common.RespondError(w, http.StatusForbidden, "Setup must be completed from the server's loopback interface")
+			loopback := isLoopbackRemote(r)
+			if proxied {
+				log.WarnContext(ctx, "setup rejected from proxied caller before first user", "remote_addr", common.RemoteAddrIP(r), "loopback", loopback)
+			} else {
+				log.WarnContext(ctx, "setup rejected before first user", "remote_addr", common.RemoteAddrIP(r), "loopback", loopback)
+			}
+			common.RespondError(w, http.StatusForbidden, "Setup requires the one-time setup secret from the server journal")
 			return
 		}
 	}
@@ -263,7 +368,7 @@ func (h *Handler) HandleSetupPOST(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	log.InfoContext(r.Context(), "user created", "username", body.Username, "remote_addr", common.RemoteAddrIP(r))
+	log.InfoContext(r.Context(), "user created", "username", truncateUsernameForLog(body.Username), "remote_addr", common.RemoteAddrIP(r))
 
 	accessToken, refreshToken, err := h.GenerateTokenPair(ctx, body.Username)
 	if err != nil {
@@ -280,6 +385,14 @@ func (h *Handler) HandleLoginPOST(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Login is a browser form endpoint; reject a foreign Origin/Referer so a
+	// cross-site form POST cannot log the victim into an attacker-controlled
+	// account (login CSRF). Non-browser clients without either header pass.
+	if !common.SameOriginRequest(r) {
+		common.RespondError(w, http.StatusForbidden, "invalid request origin")
+		return
+	}
+
 	// Bound the request body to defend against slow-loris / memory-exhaustion
 	// attacks. See HandleSetupPOST for details.
 	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
@@ -293,6 +406,15 @@ func (h *Handler) HandleLoginPOST(w http.ResponseWriter, r *http.Request) {
 		common.RespondError(w, http.StatusBadRequest, "username and password are required")
 		return
 	}
+	// Normalize and cap the username before it keys the failure store or
+	// appears in a log line. Account creation stores trimmed names, so an
+	// unnormalized or oversized name can never match a real account.
+	username, ok := normalizeUsername(body.Username)
+	if !ok {
+		common.RespondError(w, http.StatusBadRequest, "invalid username")
+		return
+	}
+	body.Username = username
 	// bcrypt silently truncates input above 72 bytes; rejecting explicitly
 	// avoids both a misleading hash and an attacker burning CPU on a huge
 	// payload before we ever call bcrypt.
@@ -302,10 +424,11 @@ func (h *Handler) HandleLoginPOST(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Rate limit check keyed on the TCP peer IP (RemoteAddrIP, port-stripped)
-	// combined with the username inside CheckAndRecordFailure. Proxy headers
-	// are deliberately ignored so rotating X-Forwarded-For/X-Real-IP per
-	// guess cannot yield a fresh username:IP bucket and bypass the
-	// 5-attempt/15-minute lockout on direct exposure. See common.RemoteAddrIP.
+	// combined with the normalized username inside CheckAndRecordFailure.
+	// Proxy headers are deliberately ignored so rotating
+	// X-Forwarded-For/X-Real-IP per guess cannot yield a fresh username:IP
+	// bucket and bypass the 5-attempt/15-minute lockout on direct exposure.
+	// See common.RemoteAddrIP.
 	if err := CheckAndRecordFailure(r.Context(), body.Username, common.RemoteAddrIP(r)); err != nil {
 		common.RespondError(w, http.StatusTooManyRequests, err.Error())
 		return
@@ -316,19 +439,22 @@ func (h *Handler) HandleLoginPOST(w http.ResponseWriter, r *http.Request) {
 
 	creds, err := h.UserStore.GetCredentials(ctx, body.Username)
 	if err != nil {
-		log.WarnContext(r.Context(), "login failed - unknown user", "username", body.Username, "remote_addr", common.RemoteAddrIP(r))
+		// Burn the same bcrypt cost as a wrong password for a real account so
+		// response timing does not reveal whether the username exists.
+		runDummyPasswordComparison([]byte(body.Password))
+		log.WarnContext(r.Context(), "login failed - unknown user", "username", truncateUsernameForLog(body.Username), "remote_addr", common.RemoteAddrIP(r))
 		common.RespondError(w, http.StatusUnauthorized, "Invalid credentials")
 		return
 	}
 
 	if err := bcrypt.CompareHashAndPassword([]byte(creds.PasswordHash), []byte(body.Password)); err != nil {
-		log.WarnContext(r.Context(), "login failed - invalid password", "username", body.Username, "remote_addr", common.RemoteAddrIP(r))
+		log.WarnContext(r.Context(), "login failed - invalid password", "username", truncateUsernameForLog(body.Username), "remote_addr", common.RemoteAddrIP(r))
 		common.RespondError(w, http.StatusUnauthorized, "Invalid credentials")
 		return
 	}
 
 	RecordSuccess(body.Username)
-	log.InfoContext(r.Context(), "user authenticated", "username", body.Username, "remote_addr", common.RemoteAddrIP(r))
+	log.InfoContext(r.Context(), "user authenticated", "username", truncateUsernameForLog(body.Username), "remote_addr", common.RemoteAddrIP(r))
 
 	accessToken, refreshToken, err := h.GenerateTokenPair(ctx, body.Username)
 	if err != nil {
@@ -340,6 +466,15 @@ func (h *Handler) HandleLoginPOST(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) HandleLogoutPOST(w http.ResponseWriter, r *http.Request) {
+	// Logout is reachable without the auth middleware and acts on the cookies
+	// the browser attaches, so a same-site sibling subdomain or another port
+	// could otherwise force the victim's session to be revoked. Reject a
+	// foreign Origin/Referer; non-browser clients without either header pass.
+	if !common.SameOriginRequest(r) {
+		common.RespondError(w, http.StatusForbidden, "invalid request origin")
+		return
+	}
+
 	// Apply the standard handler timeout so a slow revocation store cannot
 	// keep the request open indefinitely.
 	ctx, cancel := runiccommon.WithHandlerTimeout(r.Context())
@@ -349,16 +484,22 @@ func (h *Handler) HandleLogoutPOST(w http.ResponseWriter, r *http.Request) {
 	// to logout; its jti must be recorded as revoked even when the access token
 	// is already expired and absent from the request context, otherwise a
 	// copied refresh token could keep minting sessions after the client-side
-	// cookie is cleared. A browser can send both the legacy-path and current
-	// cookies, and Request.Cookie returns only the first, so revoke every
-	// valid refresh value on the request.
+	// cookie is cleared. Cookie path matching delivers only the current
+	// /api/v1/auth cookie to logout: the legacy /api/v1/auth/refresh cookie can
+	// reach the refresh endpoint, which is why that helper still scans both
+	// paths, but it never arrives here.
 	for _, refreshToken := range refreshTokenCookieValues(r) {
 		refreshClaims, err := auth.ValidateToken(refreshToken)
 		if err != nil || refreshClaims == nil || refreshClaims.TokenType != auth.TokenTypeRefresh {
 			continue
 		}
 		if err := h.TokenStore.RevokeToken(ctx, refreshClaims.UniqueID, refreshClaims.ExpiresAt.Time, "refresh"); err != nil {
-			log.WarnContext(ctx, "failed to revoke refresh token on logout", "error", err)
+			// Fail closed: clearing the cookies while the refresh jti is still
+			// valid would let a copied token keep minting sessions. Keep the
+			// cookies and report the failure so the client can retry.
+			log.ErrorContext(ctx, "failed to revoke refresh token on logout", "error", err)
+			common.RespondError(w, http.StatusInternalServerError, "Failed to revoke token")
+			return
 		}
 	}
 
@@ -458,6 +599,15 @@ func (h *Handler) HandleRefreshPOST(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Refresh acts on the cookie the browser attaches and rotates (revokes)
+	// the presented refresh token, so a same-site sibling subdomain or another
+	// port could otherwise force rotation on the victim's session. Reject a
+	// foreign Origin/Referer; non-browser clients without either header pass.
+	if !common.SameOriginRequest(r) {
+		common.RespondError(w, http.StatusForbidden, "invalid request origin")
+		return
+	}
+
 	// Apply the standard handler timeout so a slow revocation lookup cannot
 	// stall the request.
 	ctx, cancel := runiccommon.WithHandlerTimeout(r.Context())
@@ -504,6 +654,14 @@ func (h *Handler) HandleRefreshPOST(w http.ResponseWriter, r *http.Request) {
 			log.WarnContext(ctx, "refresh rejected - token version revoked", "username", candidateClaims.Username)
 			continue
 		}
+		// Refresh must be bound to the immutable user row: a re-created
+		// username has a new users.id, so a pre-deletion refresh token can
+		// never mint a session for the replacement account. Tokens minted
+		// before identity binding carry no real id and are rejected here.
+		if candidateClaims.UserID <= 0 || candidateClaims.UserID != candidateUser.ID {
+			log.WarnContext(ctx, "refresh rejected - token identity revoked", "username", candidateClaims.Username)
+			continue
+		}
 
 		claims = candidateClaims
 		user = candidateUser
@@ -520,13 +678,13 @@ func (h *Handler) HandleRefreshPOST(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Revoke the old refresh token (rotation).
-	// If revoking the old token fails, we still issue the new tokens to avoid
-	// disrupting the user's session, but we log at CRITICAL level so operators
-	// are aware that an old refresh token remains valid.
+	// Revoke the old refresh token (rotation) before issuing the replacement.
+	// If revocation cannot be recorded, fail closed: returning new cookies
+	// would leave the copied old token usable alongside the new session.
 	if err := h.TokenStore.RevokeToken(ctx, claims.UniqueID, claims.ExpiresAt.Time, "refresh"); err != nil {
-		log.ErrorContext(ctx, "CRITICAL: failed to revoke old refresh token during rotation; the old token remains valid", "error", err)
-		// Continue anyway - the new tokens are still valid
+		log.ErrorContext(ctx, "failed to revoke old refresh token during rotation", "error", err)
+		common.RespondError(w, http.StatusInternalServerError, "failed to rotate session")
+		return
 	}
 
 	log.InfoContext(ctx, "token refreshed", "username", claims.Username)

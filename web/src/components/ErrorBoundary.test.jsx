@@ -1,7 +1,20 @@
 import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { describe, test, expect, vi, beforeEach, afterEach } from 'vitest'
+import { describe, test, expect, vi, beforeAll, afterAll, beforeEach, afterEach } from 'vitest'
 import ErrorBoundary, { RouteErrorBoundary } from './ErrorBoundary'
+
+// React's dev-mode error capture dispatches a cancelable window error event for
+// every caught exception. jsdom reports that event unless it is canceled, and
+// the throws in this suite are intentional, so cancel the report file-wide.
+const suppressJsdomErrorReport = (event) => event.preventDefault()
+
+beforeAll(() => {
+  window.addEventListener('error', suppressJsdomErrorReport)
+})
+
+afterAll(() => {
+  window.removeEventListener('error', suppressJsdomErrorReport)
+})
 
 // Helper component that throws an error
 function ThrowError({ message = 'Test error' }) {

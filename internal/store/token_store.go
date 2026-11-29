@@ -18,13 +18,17 @@ func NewTokenStore(database db.Querier) *TokenStore {
 	return &TokenStore{db: database}
 }
 
-// RevokeToken inserts a token revocation entry. Callers must pass the revoked
+// RevokeToken records a token revocation entry. Callers must pass the revoked
 // token's own expiry so the entry outlives the token; a shorter TTL would let
 // the periodic cleanup drop the revocation while the token is still valid.
-// Uses INSERT OR IGNORE to handle duplicate revocations gracefully.
+// Re-revoking an existing token keeps the later of the stored and presented
+// expiry, so a row created by an earlier short-TTL revoke is extended instead
+// of being left to expire before the token.
 func (s *TokenStore) RevokeToken(ctx context.Context, uniqueID string, expiresAt time.Time, tokenType string) error {
 	_, err := s.db.ExecContext(ctx,
-		`INSERT OR IGNORE INTO revoked_tokens (unique_id, expires_at, token_type) VALUES (?, ?, ?)`,
+		`INSERT INTO revoked_tokens (unique_id, expires_at, token_type) VALUES (?, ?, ?)
+		 ON CONFLICT(unique_id) DO UPDATE SET expires_at = excluded.expires_at
+		 WHERE excluded.expires_at > revoked_tokens.expires_at`,
 		uniqueID, expiresAt.UTC().Format(time.RFC3339), tokenType)
 	if err != nil {
 		return fmt.Errorf("revoke token %q: %w", uniqueID, err)

@@ -2,14 +2,61 @@ package logs
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
+
+	"runic/internal/auth"
 	"runic/internal/models"
+	"runic/internal/store"
+	"runic/internal/testutil"
 )
+
+// TestWebSocketCheckOriginRejectsCrossSchemeAndPort proves the log-stream
+// handshake accepts only the exact scheme+host+port origin, or no Origin at all
+// from non-browser clients. A same-site page on another scheme, port, or
+// sibling subdomain must not be able to read live firewall logs through the
+// victim's session cookie.
+func TestWebSocketCheckOriginRejectsCrossSchemeAndPort(t *testing.T) {
+	tests := []struct {
+		name   string
+		host   string
+		origin string
+		https  bool
+		want   bool
+	}{
+		{name: "missing origin allowed for non-browser clients", host: "runic.home.lan:60443", https: true, want: true},
+		{name: "same origin allowed", host: "runic.home.lan:60443", origin: "https://runic.home.lan:60443", https: true, want: true},
+		{name: "cross-scheme origin rejected", host: "runic.home.lan:60443", origin: "http://runic.home.lan:60443", https: true, want: false},
+		{name: "cross-port origin rejected", host: "runic.home.lan:60443", origin: "https://runic.home.lan:3000", https: true, want: false},
+		{name: "sibling subdomain origin rejected", host: "runic.home.lan:60443", origin: "https://evil.home.lan:60443", https: true, want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/logs/stream", nil)
+			if tt.https {
+				req.TLS = &tls.ConnectionState{}
+			}
+			req.Host = tt.host
+			if tt.origin != "" {
+				req.Header.Set("Origin", tt.origin)
+			}
+			if got := upgrader.CheckOrigin(req); got != tt.want {
+				t.Errorf("CheckOrigin() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
 
 // =============================================================================
 // Hub Tests
@@ -290,6 +337,155 @@ func TestHub_Run_ContextCancellation(t *testing.T) {
 	// Cancel immediately to stop
 	cancel()
 	wg.Wait()
+}
+
+// TestHub_Broadcast_RevokedClientNoDelivery proves a stream whose credential
+// revalidation fails stops receiving events and is evicted from the hub.
+func TestHub_Broadcast_RevokedClientNoDelivery(t *testing.T) {
+	hub := NewHub()
+	var allowed atomic.Bool
+	allowed.Store(true)
+	client := &Client{
+		hub:          hub,
+		send:         make(chan []byte, 8),
+		filterPeerID: -1,
+		revalidate:   func(context.Context) bool { return allowed.Load() },
+	}
+	hub.mu.Lock()
+	hub.clients[client] = true
+	hub.mu.Unlock()
+
+	hub.Broadcast(&models.LogEvent{ID: 1, PeerID: 1, Action: "ACCEPT", Timestamp: time.Now()})
+	select {
+	case msg := <-client.send:
+		var received models.LogEvent
+		if err := json.Unmarshal(msg, &received); err != nil || received.ID != 1 {
+			t.Fatalf("expected the authorized event, got %s", msg)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("authorized client did not receive the event")
+	}
+
+	allowed.Store(false)
+	// Force the cached revalidation result to be discarded so the revoked
+	// credential is checked immediately.
+	client.authMu.Lock()
+	client.authCheckedAt = time.Time{}
+	client.authMu.Unlock()
+
+	hub.Broadcast(&models.LogEvent{ID: 2, PeerID: 1, Action: "ACCEPT", Timestamp: time.Now()})
+
+	select {
+	case msg, ok := <-client.send:
+		if ok {
+			var received models.LogEvent
+			if err := json.Unmarshal(msg, &received); err == nil && received.ID == 2 {
+				t.Fatal("revoked client received an event after revalidation failed")
+			}
+		}
+	case <-time.After(200 * time.Millisecond):
+		// No event is expected; eviction may already have closed the channel.
+	}
+
+	hub.mu.RLock()
+	_, registered := hub.clients[client]
+	hub.mu.RUnlock()
+	if registered {
+		t.Fatal("expected the revoked client to be evicted from the hub")
+	}
+}
+
+// TestLogsStreamClosesAfterRevocation is the connect -> revoke -> no-delivery
+// integration test: a real WebSocket client receives an event, the access
+// token's jti is revoked, and a subsequent broadcast must not reach it.
+func TestLogsStreamClosesAfterRevocation(t *testing.T) {
+	db, cleanup := testutil.SetupTestDB(t)
+	defer cleanup()
+
+	useTestSigningKey(t)
+	tokenStore := store.NewTokenStore(db)
+	auth.SetTokenStore(tokenStore)
+	t.Cleanup(func() { auth.SetTokenStore(nil) })
+
+	token, err := auth.GenerateToken("stream-user", "viewer", auth.TokenTypeAccess, time.Hour)
+	if err != nil {
+		t.Fatalf("generate access token: %v", err)
+	}
+	claims, err := auth.ValidateToken(token)
+	if err != nil || claims == nil {
+		t.Fatalf("validate access token: %v", err)
+	}
+
+	hub := NewHub()
+	hubCtx, hubCancel := context.WithCancel(context.Background())
+	defer hubCancel()
+	go hub.Run(hubCtx)
+
+	server := httptest.NewServer(MakeLogsStreamHandler(hub, tokenStore))
+	defer server.Close()
+
+	header := http.Header{}
+	header.Set("Cookie", "runic_access_token="+token)
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, header)
+	if err != nil {
+		t.Fatalf("dial logs stream: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	// Wait for the hub to register the upgraded client.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		hub.mu.RLock()
+		registered := len(hub.clients)
+		hub.mu.RUnlock()
+		if registered > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("log stream was not registered")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	hub.Broadcast(&models.LogEvent{ID: 1, PeerID: 1, Action: "ACCEPT", Timestamp: time.Now()})
+	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatalf("set read deadline: %v", err)
+	}
+	_, payload, err := conn.ReadMessage()
+	if err != nil {
+		t.Fatalf("read authorized event: %v", err)
+	}
+	var received models.LogEvent
+	if err := json.Unmarshal(payload, &received); err != nil || received.ID != 1 {
+		t.Fatalf("unexpected first event: %s", payload)
+	}
+
+	if err := tokenStore.RevokeToken(context.Background(), claims.UniqueID, claims.ExpiresAt.Time, "access"); err != nil {
+		t.Fatalf("revoke access token: %v", err)
+	}
+
+	// Discard the cached revalidation result on the connected client so the
+	// next broadcast performs the revocation check immediately.
+	hub.mu.RLock()
+	for client := range hub.clients {
+		client.authMu.Lock()
+		client.authCheckedAt = time.Time{}
+		client.authMu.Unlock()
+	}
+	hub.mu.RUnlock()
+
+	hub.Broadcast(&models.LogEvent{ID: 2, PeerID: 1, Action: "ACCEPT", Timestamp: time.Now()})
+	if err := conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond)); err != nil {
+		t.Fatalf("set read deadline: %v", err)
+	}
+	_, payload, err = conn.ReadMessage()
+	if err == nil {
+		var leaked models.LogEvent
+		if decodeErr := json.Unmarshal(payload, &leaked); decodeErr == nil && leaked.ID == 2 {
+			t.Fatal("revoked stream received an event after token revocation")
+		}
+	}
 }
 
 // =============================================================================

@@ -2,8 +2,10 @@ package auth
 
 import (
 	"context"
+	"crypto/tls"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -18,8 +20,12 @@ import (
 	"runic/internal/testutil"
 )
 
+const testSetupSecret = "test-setup-secret-0123456789abcdef"
+
 func newTestHandler(db *sql.DB) *Handler {
-	return NewHandler(store.NewUserStore(db), store.NewTokenStore(db), db)
+	h := NewHandler(store.NewUserStore(db), store.NewTokenStore(db), db)
+	h.SetupSecret = testSetupSecret
+	return h
 }
 
 // Helper to set admin context on request
@@ -143,6 +149,7 @@ func TestHandleSetupPOST_Success(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/setup",
 		strings.NewReader(`{"username":"admin","password":"password123"}`))
 	r.RemoteAddr = "127.0.0.1:12345" // Loopback caller: first-run setup is loopback-only
+	r.Header.Set(SetupSecretHeader, testSetupSecret)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -209,11 +216,13 @@ func TestSetupPost_RejectsNonLoopbackBeforeFirstUser(t *testing.T) {
 		t.Fatalf("expected no user to be created by a non-loopback setup, got %d", count)
 	}
 
-	// A loopback caller can still complete the first-run bootstrap.
+	// A loopback caller can still complete the first-run bootstrap once it
+	// presents the out-of-band setup secret.
 	w = httptest.NewRecorder()
 	r = httptest.NewRequest(http.MethodPost, "/api/v1/setup",
 		strings.NewReader(`{"username":"localadmin","password":"password123"}`))
 	r.RemoteAddr = "127.0.0.1:4444"
+	r.Header.Set(SetupSecretHeader, testSetupSecret)
 	h.HandleSetupPOST(w, r)
 
 	if w.Code != http.StatusCreated {
@@ -1343,6 +1352,73 @@ func TestHandleRefreshPOST_DeletedUserRejected(t *testing.T) {
 	}
 }
 
+// TestSessionTokensRejectedAfterUserDeleteAndRecreate is the regression for the
+// session-epoch collision: deleting a user and re-creating the same username
+// must not revive the old account's access or refresh tokens. The tokens carry
+// the deleted row's immutable id and version, while the replacement row has a
+// new autoincrement id and a fresh random session epoch.
+func TestSessionTokensRejectedAfterUserDeleteAndRecreate(t *testing.T) {
+	db, cleanup := testutil.SetupTestDB(t)
+	defer cleanup()
+
+	setupTestJWT(t, db)
+	userStore := store.NewUserStore(db)
+	auth.SetSessionUserStore(userStore)
+	t.Cleanup(func() { auth.SetSessionUserStore(nil) })
+
+	hash, err := bcrypt.GenerateFromPassword([]byte("password123"), 12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if _, err := userStore.CreateUser(ctx, nil, "recreateduser", string(hash), "", "admin"); err != nil {
+		t.Fatalf("CreateUser failed: %v", err)
+	}
+
+	h := newTestHandler(db)
+	accessToken, refreshToken, err := h.GenerateTokenPair(ctx, "recreateduser")
+	if err != nil {
+		t.Fatalf("GenerateTokenPair failed: %v", err)
+	}
+
+	user, err := userStore.GetUserByUsername(ctx, "recreateduser")
+	if err != nil {
+		t.Fatalf("GetUserByUsername failed: %v", err)
+	}
+	if err := userStore.DeleteUser(ctx, user.ID); err != nil {
+		t.Fatalf("DeleteUser failed: %v", err)
+	}
+	if _, err := userStore.CreateUser(ctx, nil, "recreateduser", string(hash), "", "admin"); err != nil {
+		t.Fatalf("re-create user failed: %v", err)
+	}
+
+	// The old access token must not authenticate against the replacement row.
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("handler must not run for a token belonging to the deleted user")
+		w.WriteHeader(http.StatusOK)
+	})
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodGet, "/protected", nil)
+	r.Header.Set("Authorization", "Bearer "+accessToken)
+	auth.Middleware(handler).ServeHTTP(w, r)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("old access token: expected status %d, got %d: %s", http.StatusUnauthorized, w.Code, w.Body.String())
+	}
+
+	// The old refresh token must not exchange for a session for the
+	// replacement row.
+	w = httptest.NewRecorder()
+	r = httptest.NewRequest(http.MethodPost, "/api/v1/auth/refresh", nil)
+	r.AddCookie(&http.Cookie{Name: RefreshTokenCookieName, Value: refreshToken})
+	h.HandleRefreshPOST(w, r)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("old refresh token: expected status %d, got %d: %s", http.StatusUnauthorized, w.Code, w.Body.String())
+	}
+	if len(w.Result().Cookies()) != 0 {
+		t.Errorf("expected no token cookies for the deleted user's refresh token, got %d", len(w.Result().Cookies()))
+	}
+}
+
 func TestHandleRefreshPOST_LegacyTokenWithoutVersionRejected(t *testing.T) {
 	db, cleanup := testutil.SetupTestDB(t)
 	defer cleanup()
@@ -1375,6 +1451,44 @@ func TestHandleRefreshPOST_LegacyTokenWithoutVersionRejected(t *testing.T) {
 
 	if w.Code != http.StatusUnauthorized {
 		t.Fatalf("expected status %d for a legacy refresh token, got %d: %s", http.StatusUnauthorized, w.Code, w.Body.String())
+	}
+}
+
+// TestHandleRefreshPOST_MissingUserIDRejected proves a refresh token carrying
+// a live session version but no immutable users.id cannot exchange for a new
+// session, matching the access-token middleware's identity requirement.
+func TestHandleRefreshPOST_MissingUserIDRejected(t *testing.T) {
+	db, cleanup := testutil.SetupTestDB(t)
+	defer cleanup()
+
+	setupTestJWT(t, db)
+
+	hash, err := bcrypt.GenerateFromPassword([]byte("password123"), 12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("INSERT INTO users (username, password_hash, role) VALUES (?, ?, ?)",
+		"missingiduser", string(hash), "admin"); err != nil {
+		t.Fatal(err)
+	}
+
+	refreshToken, err := auth.GenerateTokenWithIdentity("missingiduser", "admin", auth.TokenTypeRefresh, 0, 1, time.Hour)
+	if err != nil {
+		t.Fatalf("failed to generate refresh token: %v", err)
+	}
+
+	h := newTestHandler(db)
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/auth/refresh", nil)
+	r.AddCookie(&http.Cookie{Name: RefreshTokenCookieName, Value: refreshToken})
+
+	h.HandleRefreshPOST(w, r)
+
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("expected status %d for a refresh token without a user id, got %d: %s", http.StatusUnauthorized, w.Code, w.Body.String())
+	}
+	if len(w.Result().Cookies()) != 0 {
+		t.Errorf("expected no token cookies for a refresh token without a user id, got %d", len(w.Result().Cookies()))
 	}
 }
 
@@ -1482,6 +1596,7 @@ func TestHandleSetup_POST(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/setup",
 		strings.NewReader(`{"username":"setupuser","password":"password123"}`))
 	r.RemoteAddr = "127.0.0.1:23457" // Loopback caller: first-run setup is loopback-only
+	r.Header.Set(SetupSecretHeader, testSetupSecret)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -1491,6 +1606,496 @@ func TestHandleSetup_POST(t *testing.T) {
 
 	if w.Code != http.StatusCreated {
 		t.Errorf("expected status %d, got %d", http.StatusCreated, w.Code)
+	}
+}
+
+// failingRevocationStore is a TokenStore whose revocation writes fail. It
+// exercises the fail-closed logout and refresh paths.
+type failingRevocationStore struct {
+	err error
+}
+
+func (f failingRevocationStore) RevokeToken(context.Context, string, time.Time, string) error {
+	return f.err
+}
+
+func (f failingRevocationStore) IsTokenRevoked(context.Context, string) (bool, error) {
+	return false, nil
+}
+
+func (f failingRevocationStore) CleanupExpiredTokens(context.Context) error { return nil }
+
+var _ TokenStore = failingRevocationStore{}
+
+func TestHandleLoginPOST_OversizedUsernameRejectedBeforeRateLimit(t *testing.T) {
+	ResetRateLimitStore()
+	db, cleanup := testutil.SetupTestDB(t)
+	defer cleanup()
+
+	setupTestJWT(t, db)
+
+	h := newTestHandler(db)
+	w := httptest.NewRecorder()
+	body := fmt.Sprintf(`{"username":%q,"password":"password123"}`, strings.Repeat("a", maxUsernameLength+1))
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(body))
+
+	h.HandleLoginPOST(w, r)
+
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("oversized username: expected status %d, got %d: %s", http.StatusBadRequest, w.Code, w.Body.String())
+	}
+	rateLimitMutex.Lock()
+	entries := len(rateLimitStore)
+	rateLimitMutex.Unlock()
+	if entries != 0 {
+		t.Fatalf("expected no rate-limit entry for a rejected username, got %d", entries)
+	}
+}
+
+func TestHandleLoginPOST_RejectsForeignOrigin(t *testing.T) {
+	ResetRateLimitStore()
+	db, cleanup := testutil.SetupTestDB(t)
+	defer cleanup()
+
+	setupTestJWT(t, db)
+
+	h := newTestHandler(db)
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login",
+		strings.NewReader(`{"username":"csrfuser","password":"password123"}`))
+	r.Host = "runic.example"
+	r.Header.Set("Origin", "https://evil.example")
+
+	h.HandleLoginPOST(w, r)
+
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("foreign Origin: expected status %d, got %d: %s", http.StatusForbidden, w.Code, w.Body.String())
+	}
+
+	// A foreign Referer is rejected when Origin is absent.
+	w = httptest.NewRecorder()
+	r = httptest.NewRequest(http.MethodPost, "/api/v1/auth/login",
+		strings.NewReader(`{"username":"csrfuser","password":"password123"}`))
+	r.Host = "runic.example"
+	r.Header.Set("Referer", "https://evil.example/login")
+	h.HandleLoginPOST(w, r)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("foreign Referer: expected status %d, got %d: %s", http.StatusForbidden, w.Code, w.Body.String())
+	}
+
+	// A same-origin Origin reaches the credential check (401 for the unknown
+	// user), proving the CSRF gate does not block legitimate browser logins.
+	// The request uses an HTTPS target so its scheme matches the HTTPS Origin.
+	w = httptest.NewRecorder()
+	r = httptest.NewRequest(http.MethodPost, "https://runic.example/api/v1/auth/login",
+		strings.NewReader(`{"username":"csrfuser","password":"password123"}`))
+	r.Header.Set("Origin", "https://runic.example")
+	h.HandleLoginPOST(w, r)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("same-origin login: expected status %d, got %d: %s", http.StatusUnauthorized, w.Code, w.Body.String())
+	}
+}
+
+func TestHandleSetupPOST_RejectsForeignOrigin(t *testing.T) {
+	resetAllRateLimiters()
+	db, cleanup := testutil.SetupTestDB(t)
+	defer cleanup()
+
+	setupTestJWT(t, db)
+
+	h := newTestHandler(db)
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/setup",
+		strings.NewReader(`{"username":"csrfadmin","password":"password123"}`))
+	r.RemoteAddr = "127.0.0.1:12345" // loopback plus a valid secret would otherwise be allowed
+	r.Header.Set(SetupSecretHeader, testSetupSecret)
+	r.Host = "runic.example"
+	r.Header.Set("Origin", "https://evil.example")
+
+	h.HandleSetupPOST(w, r)
+
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("foreign Origin setup: expected status %d, got %d: %s", http.StatusForbidden, w.Code, w.Body.String())
+	}
+	var count int
+	if err := db.QueryRow("SELECT COUNT(*) FROM users").Scan(&count); err != nil {
+		t.Fatalf("count users: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("cross-site setup created %d users", count)
+	}
+}
+
+// TestLogoutPOST_RejectsCrossOrigin proves a same-site sibling subdomain,
+// sibling port, or cross-scheme Origin cannot force logout, while same-origin
+// and non-browser (absent header) requests still revoke the presented refresh
+// token and clear the auth cookies.
+func TestLogoutPOST_RejectsCrossOrigin(t *testing.T) {
+	db, cleanup := testutil.SetupTestDB(t)
+	defer cleanup()
+
+	setupTestJWT(t, db)
+
+	hash, err := bcrypt.GenerateFromPassword([]byte("password123"), 12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("INSERT INTO users (username, password_hash, role) VALUES (?, ?, ?)",
+		"logoutoriginuser", string(hash), "admin"); err != nil {
+		t.Fatal(err)
+	}
+
+	h := newTestHandler(db)
+
+	tests := []struct {
+		name       string
+		origin     string
+		referer    string
+		wantStatus int
+	}{
+		{
+			name:       "sibling subdomain rejected",
+			origin:     "https://evil.home.lan:60443",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "sibling port rejected",
+			origin:     "https://runic.home.lan:8443",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "cross-scheme origin rejected",
+			origin:     "http://runic.home.lan:60443",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "foreign referer rejected when origin absent",
+			referer:    "https://evil.home.lan:60443/index.html",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "same origin accepted",
+			origin:     "https://runic.home.lan:60443",
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:       "same-origin referer accepted",
+			referer:    "https://runic.home.lan:60443/index.html",
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:       "absent origin accepted for non-browser clients",
+			wantStatus: http.StatusOK,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, refreshToken, err := h.GenerateTokenPair(context.Background(), "logoutoriginuser")
+			if err != nil {
+				t.Fatalf("GenerateTokenPair: %v", err)
+			}
+			claims, err := auth.ValidateToken(refreshToken)
+			if err != nil || claims == nil {
+				t.Fatalf("ValidateToken: %v", err)
+			}
+
+			w := httptest.NewRecorder()
+			r := httptest.NewRequest(http.MethodPost, "/api/v1/auth/logout", nil)
+			r.Host = "runic.home.lan:60443"
+			r.TLS = &tls.ConnectionState{}
+			r.AddCookie(&http.Cookie{Name: RefreshTokenCookieName, Value: refreshToken})
+			if tt.origin != "" {
+				r.Header.Set("Origin", tt.origin)
+			}
+			if tt.referer != "" {
+				r.Header.Set("Referer", tt.referer)
+			}
+
+			h.HandleLogoutPOST(w, r)
+
+			if w.Code != tt.wantStatus {
+				t.Fatalf("status = %d, want %d: %s", w.Code, tt.wantStatus, w.Body.String())
+			}
+
+			revoked, err := h.TokenStore.IsTokenRevoked(context.Background(), claims.UniqueID)
+			if err != nil {
+				t.Fatalf("IsTokenRevoked: %v", err)
+			}
+			if tt.wantStatus == http.StatusForbidden {
+				if revoked {
+					t.Fatal("cross-origin logout revoked the refresh token")
+				}
+				if len(w.Result().Cookies()) != 0 {
+					t.Fatalf("cross-origin logout cleared cookies: %v", w.Result().Cookies())
+				}
+				return
+			}
+			if !revoked {
+				t.Fatal("same-origin logout did not revoke the refresh token")
+			}
+		})
+	}
+}
+
+// TestRefreshPOST_RejectsCrossOrigin proves a same-site sibling subdomain,
+// sibling port, or cross-scheme Origin cannot force refresh rotation, while
+// same-origin and non-browser (absent header) requests still rotate the token.
+func TestRefreshPOST_RejectsCrossOrigin(t *testing.T) {
+	db, cleanup := testutil.SetupTestDB(t)
+	defer cleanup()
+
+	setupTestJWT(t, db)
+
+	hash, err := bcrypt.GenerateFromPassword([]byte("password123"), 12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("INSERT INTO users (username, password_hash, role) VALUES (?, ?, ?)",
+		"refreshoriginuser", string(hash), "admin"); err != nil {
+		t.Fatal(err)
+	}
+
+	h := newTestHandler(db)
+
+	tests := []struct {
+		name       string
+		origin     string
+		referer    string
+		wantStatus int
+	}{
+		{
+			name:       "sibling subdomain rejected",
+			origin:     "https://evil.home.lan:60443",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "sibling port rejected",
+			origin:     "https://runic.home.lan:8443",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "cross-scheme origin rejected",
+			origin:     "http://runic.home.lan:60443",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "foreign referer rejected when origin absent",
+			referer:    "https://evil.home.lan:60443/index.html",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "same origin accepted",
+			origin:     "https://runic.home.lan:60443",
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:       "same-origin referer accepted",
+			referer:    "https://runic.home.lan:60443/index.html",
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:       "absent origin accepted for non-browser clients",
+			wantStatus: http.StatusOK,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, refreshToken, err := h.GenerateTokenPair(context.Background(), "refreshoriginuser")
+			if err != nil {
+				t.Fatalf("GenerateTokenPair: %v", err)
+			}
+			claims, err := auth.ValidateToken(refreshToken)
+			if err != nil || claims == nil {
+				t.Fatalf("ValidateToken: %v", err)
+			}
+
+			w := httptest.NewRecorder()
+			r := httptest.NewRequest(http.MethodPost, "/api/v1/auth/refresh", nil)
+			r.Host = "runic.home.lan:60443"
+			r.TLS = &tls.ConnectionState{}
+			r.AddCookie(&http.Cookie{Name: RefreshTokenCookieName, Value: refreshToken})
+			if tt.origin != "" {
+				r.Header.Set("Origin", tt.origin)
+			}
+			if tt.referer != "" {
+				r.Header.Set("Referer", tt.referer)
+			}
+
+			h.HandleRefreshPOST(w, r)
+
+			if w.Code != tt.wantStatus {
+				t.Fatalf("status = %d, want %d: %s", w.Code, tt.wantStatus, w.Body.String())
+			}
+
+			revoked, err := h.TokenStore.IsTokenRevoked(context.Background(), claims.UniqueID)
+			if err != nil {
+				t.Fatalf("IsTokenRevoked: %v", err)
+			}
+			if tt.wantStatus == http.StatusForbidden {
+				if revoked {
+					t.Fatal("cross-origin refresh rotated the refresh token")
+				}
+				if len(w.Result().Cookies()) != 0 {
+					t.Fatalf("cross-origin refresh issued cookies: %v", w.Result().Cookies())
+				}
+				return
+			}
+			if !revoked {
+				t.Fatal("same-origin refresh did not rotate the refresh token")
+			}
+			cookies := make(map[string]*http.Cookie)
+			for _, c := range w.Result().Cookies() {
+				cookies[c.Name] = c
+			}
+			if cookies["runic_access_token"] == nil || cookies["runic_refresh_token"] == nil {
+				t.Fatalf("same-origin refresh did not issue rotated cookies: %v", w.Result().Cookies())
+			}
+		})
+	}
+}
+
+func TestDummyPasswordHashHasProductionCost(t *testing.T) {
+	cost, err := bcrypt.Cost([]byte(dummyPasswordHash))
+	if err != nil {
+		t.Fatalf("dummy password hash is invalid: %v", err)
+	}
+	if cost != 12 {
+		t.Fatalf("dummy password hash cost = %d, want 12", cost)
+	}
+}
+
+func TestHandleLoginPOST_UnknownUserRunsDummyBcrypt(t *testing.T) {
+	ResetRateLimitStore()
+	db, cleanup := testutil.SetupTestDB(t)
+	defer cleanup()
+
+	setupTestJWT(t, db)
+
+	h := newTestHandler(db)
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login",
+		strings.NewReader(`{"username":"does-not-exist","password":"password123"}`))
+
+	start := time.Now()
+	h.HandleLoginPOST(w, r)
+	elapsed := time.Since(start)
+
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("unknown user: expected status %d, got %d: %s", http.StatusUnauthorized, w.Code, w.Body.String())
+	}
+	// A cost-12 bcrypt comparison takes well over 10ms on any supported
+	// hardware; returning in under that bound means the dummy comparison was
+	// skipped and the response leaks account existence by timing.
+	if elapsed < 10*time.Millisecond {
+		t.Fatalf("unknown-user login returned in %s; dummy bcrypt was not performed", elapsed)
+	}
+}
+
+func TestHandleLogoutPOST_FailsClosedWhenRefreshRevocationFails(t *testing.T) {
+	db, cleanup := testutil.SetupTestDB(t)
+	defer cleanup()
+
+	setupTestJWT(t, db)
+
+	hash, err := bcrypt.GenerateFromPassword([]byte("password123"), 12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("INSERT INTO users (username, password_hash, role) VALUES (?, ?, ?)",
+		"logoutfailuser", string(hash), "admin"); err != nil {
+		t.Fatal(err)
+	}
+
+	h := newTestHandler(db)
+	_, refreshToken, err := h.GenerateTokenPair(context.Background(), "logoutfailuser")
+	if err != nil {
+		t.Fatalf("failed to generate token pair: %v", err)
+	}
+
+	h.TokenStore = failingRevocationStore{err: errors.New("revocation storage unavailable")}
+
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/auth/logout", nil)
+	r.AddCookie(&http.Cookie{Name: RefreshTokenCookieName, Value: refreshToken})
+
+	h.HandleLogoutPOST(w, r)
+
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("expected status %d when refresh revocation fails, got %d: %s", http.StatusInternalServerError, w.Code, w.Body.String())
+	}
+	for _, c := range w.Result().Cookies() {
+		if c.MaxAge < 0 {
+			t.Fatalf("logout cleared cookie %q even though revocation failed", c.Name)
+		}
+	}
+}
+
+func TestHandleLogoutPOST_FailsClosedWhenAccessRevocationFails(t *testing.T) {
+	db, cleanup := testutil.SetupTestDB(t)
+	defer cleanup()
+
+	setupTestJWT(t, db)
+
+	h := newTestHandler(db)
+	accessToken, err := auth.GenerateToken("logoutaccessfail", "admin", auth.TokenTypeAccess, time.Hour)
+	if err != nil {
+		t.Fatalf("failed to generate access token: %v", err)
+	}
+
+	h.TokenStore = failingRevocationStore{err: errors.New("revocation storage unavailable")}
+
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/auth/logout", nil)
+	r.AddCookie(&http.Cookie{Name: "runic_access_token", Value: accessToken})
+
+	h.HandleLogoutPOST(w, r)
+
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("expected status %d when access revocation fails, got %d: %s", http.StatusInternalServerError, w.Code, w.Body.String())
+	}
+	for _, c := range w.Result().Cookies() {
+		if c.MaxAge < 0 {
+			t.Fatalf("logout cleared cookie %q even though revocation failed", c.Name)
+		}
+	}
+}
+
+func TestHandleRefreshPOST_FailsClosedWhenRotationRevocationFails(t *testing.T) {
+	db, cleanup := testutil.SetupTestDB(t)
+	defer cleanup()
+
+	setupTestJWT(t, db)
+
+	hash, err := bcrypt.GenerateFromPassword([]byte("password123"), 12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("INSERT INTO users (username, password_hash, role) VALUES (?, ?, ?)",
+		"refreshfailuser", string(hash), "admin"); err != nil {
+		t.Fatal(err)
+	}
+
+	h := newTestHandler(db)
+	_, refreshToken, err := h.GenerateTokenPair(context.Background(), "refreshfailuser")
+	if err != nil {
+		t.Fatalf("failed to generate token pair: %v", err)
+	}
+
+	h.TokenStore = failingRevocationStore{err: errors.New("revocation storage unavailable")}
+
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/auth/refresh", nil)
+	r.AddCookie(&http.Cookie{Name: RefreshTokenCookieName, Value: refreshToken})
+
+	h.HandleRefreshPOST(w, r)
+
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("expected status %d when rotation revocation fails, got %d: %s", http.StatusInternalServerError, w.Code, w.Body.String())
+	}
+	if len(w.Result().Cookies()) != 0 {
+		t.Fatalf("refresh issued %d cookies even though old-token revocation failed", len(w.Result().Cookies()))
 	}
 }
 

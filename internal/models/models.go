@@ -105,9 +105,12 @@ type RuleBundleRow struct {
 }
 
 // UserRow intentionally omits the password_hash field from JSON serialization.
+// ID is the immutable session identity: user tokens embed it and are rejected
+// when the live row's id differs, so deleting an account and re-creating the
+// same username can never revive that account's sessions.
 // TokenVersion is the user's live session epoch: user tokens embed the version
-// they were minted under and are rejected once the stored value differs.
-// It is server-side state, so it is excluded from API JSON like credentials.
+// they were minted under and are rejected once the stored value differs. It is
+// server-side state, so it is excluded from API JSON like credentials.
 type UserRow struct {
 	ID           int       `json:"id"`
 	Username     string    `json:"username"`

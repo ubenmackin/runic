@@ -72,6 +72,7 @@ func TestMigrateSchemaAddsMissingColumns(t *testing.T) {
 		// recreation migrations. These columns need a dedicated test if needed.
 		{"policies", "is_pending_delete"},
 		{"revoked_tokens", "token_type"},
+		{"user_api_tokens", "token_version"},
 		{"user_notification_preferences", "quiet_hours_enabled"},
 		{"user_notification_preferences", "digest_frequency"},
 		{"user_notification_preferences", "digest_timezone"},
@@ -190,6 +191,8 @@ func TestMigrateSchemaAddsMissingColumns(t *testing.T) {
 		{"policies", "is_pending_delete", true},
 		// Revoked tokens table migrations
 		{"revoked_tokens", "token_type", true},
+		// User API token migrations
+		{"user_api_tokens", "token_version", true},
 		// User notification preferences table migrations
 		{"user_notification_preferences", "quiet_hours_enabled", true},
 		{"user_notification_preferences", "digest_frequency", true},

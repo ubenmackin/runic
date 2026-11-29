@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/binary"
 	"fmt"
 	"strings"
 
@@ -10,6 +12,12 @@ import (
 	"runic/internal/db"
 	"runic/internal/models"
 )
+
+// MaxUsernameLength caps usernames at the DNS-name maximum (253 bytes). The
+// login and setup handlers reject longer names before they can key the failure
+// store, so account creation must enforce the same bound or it can store an
+// account that can never authenticate.
+const MaxUsernameLength = 253
 
 type UserStore struct {
 	db db.Querier
@@ -118,20 +126,34 @@ func (s *UserStore) CountUsersTx(ctx context.Context, q db.Querier) (int, error)
 }
 
 // CreateUser inserts a new user. passwordHash must already be a bcrypt hash.
-// The email is normalized (trimmed, lower-cased) via common.NormalizeEmail
-// and rejected with common.ErrInvalidEmail when non-empty but malformed, so
-// direct store callers get the same guarantees as the API handler layer.
+// The username must be the trimmed 1-MaxUsernameLength form the login and
+// setup handlers accept, and the email is normalized (trimmed, lower-cased)
+// via common.NormalizeEmail and rejected with common.ErrInvalidEmail when
+// non-empty but malformed, so direct store callers get the same guarantees as
+// the API handler layer.
+//
+// The row's token_version is allocated to a fresh random session epoch instead
+// of relying on the schema default. Together with the immutable users.id this
+// keeps a deleted account's session epoch from being reused when the same
+// username is created again; a password change still bumps the epoch.
 func (s *UserStore) CreateUser(ctx context.Context, q db.Querier, username, passwordHash, email, role string) (int64, error) {
 	if q == nil {
 		q = s.db
+	}
+	if username == "" || len(username) > MaxUsernameLength {
+		return 0, fmt.Errorf("create user: username must be 1-%d bytes", MaxUsernameLength)
 	}
 	email = common.NormalizeEmail(email)
 	if email != "" && !common.ValidateEmail(email) {
 		return 0, fmt.Errorf("create user %w: %q", common.ErrInvalidEmail, email)
 	}
+	epoch, err := newSessionEpoch()
+	if err != nil {
+		return 0, fmt.Errorf("allocate session epoch: %w", err)
+	}
 	result, err := q.ExecContext(ctx,
-		"INSERT INTO users (username, password_hash, email, role) VALUES (?, ?, ?, ?)",
-		username, passwordHash, email, role)
+		"INSERT INTO users (username, password_hash, email, role, token_version) VALUES (?, ?, ?, ?, ?)",
+		username, passwordHash, email, role, epoch)
 	if err != nil {
 		return 0, fmt.Errorf("insert user: %w", err)
 	}
@@ -140,6 +162,22 @@ func (s *UserStore) CreateUser(ctx context.Context, q db.Querier, username, pass
 		return 0, fmt.Errorf("get insert id: %w", err)
 	}
 	return id, nil
+}
+
+// newSessionEpoch returns a positive random session epoch. Random allocation
+// keeps delete/recreate cycles from reusing a version while leaving ample room
+// for the password-change increments applied to token_version. The epoch is
+// capped at 62 bits so later increments can never overflow a signed integer.
+func newSessionEpoch() (int64, error) {
+	var buf [8]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return 0, err
+	}
+	epoch := int64(binary.BigEndian.Uint64(buf[:]) & 0x3FFFFFFFFFFFFFFF)
+	if epoch < 2 {
+		epoch += 2
+	}
+	return epoch, nil
 }
 
 // UpdateUserFields specifies which fields to update. Only non-zero / non-empty values are applied to the query.
@@ -157,7 +195,10 @@ type UpdateUserFields struct {
 //
 // When PasswordHash is set, token_version is incremented in the same statement
 // so every access/refresh token minted under the previous password epoch stops
-// authenticating atomically with the credential change.
+// authenticating atomically with the credential change. A role change does not
+// bump token_version: the auth middleware authorizes session tokens with the
+// live role resolved from the user row, so demotions and promotions apply on
+// the next request without revoking the session.
 func (s *UserStore) UpdateUser(ctx context.Context, id int, fields UpdateUserFields) error {
 	var setClauses []string
 	var args []interface{}
@@ -206,9 +247,12 @@ func (s *UserStore) UpdateUser(ctx context.Context, id int, fields UpdateUserFie
 
 // DeleteUser deletes a user by ID. Returns sql.ErrNoRows if no row was affected.
 // Removing the row revokes all of the user's sessions: the auth middleware and
-// refresh handler resolve the live user before honoring a token, so tokens for
-// a deleted username are rejected (access tokens for users who never had the
-// token_version column are bounded by their short TTL).
+// refresh handler resolve the live user before honoring a token and reject
+// tokens whose immutable users.id does not match, so tokens for a deleted
+// username fail lookup, and a re-created username gets a new autoincrement id
+// and a fresh random session epoch. Issued JWT ids are not persisted, so there
+// is no per-user jti list to add to revoked_tokens; the identity binding is the
+// revocation mechanism.
 func (s *UserStore) DeleteUser(ctx context.Context, id int) error {
 	result, err := s.db.ExecContext(ctx, "DELETE FROM users WHERE id = ?", id)
 	if err != nil {

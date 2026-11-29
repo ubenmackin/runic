@@ -14,7 +14,10 @@
 #   --skip-build       Skip building, assume binaries already exist
 #   --non-interactive Run without prompts (use defaults)
 #   --control-plane   Specify control plane URL
-#   --jwt-secret      Specify JWT secret
+#   --jwt-secret-file Read the JWT signing key from a root-only file
+#
+# Secrets are never accepted on the command line: argv is visible through
+# ps(1) and /proc/<pid>/cmdline and is retained in shell history.
 #
 # =========================================================
 
@@ -41,6 +44,7 @@ SOURCE_DIR="/opt/runic/src"
 LOG_FILE="/var/log/runic-install.log"
 BINARY_NAME="runic-server"
 SERVICE_NAME="runic-server"
+SETUP_SECRET_HEADER="X-Runic-Setup-Secret"
 
 # Defaults
 DEFAULT_CONTROL_PLANE="localhost:60443"
@@ -54,6 +58,7 @@ SKIP_BUILD=false
 NON_INTERACTIVE=false
 PROVIDED_CONTROL_PLANE=""
 PROVIDED_JWT_SECRET=""
+PROVIDED_JWT_SECRET_FILE=""
 COMMIT_REF=""
 
 # Temporary directories for cleanup
@@ -221,6 +226,51 @@ generate_secret() {
     fi
 
     echo "$secret"
+}
+
+# read_secret_file reads a secret from a root-only file. Only the first line
+# is used (a trailing CR is stripped) and the file must be owned by root with
+# mode 600 or 400, so a local unprivileged user can never read the persisted
+# key. Diagnostics go to stderr (log ERROR) and never contaminate the value
+# written to stdout.
+read_secret_file() {
+    local path="$1"
+    local label="$2"
+    local mode owner secret
+
+    if [ ! -f "$path" ]; then
+        log ERROR "$label file not found: $path"
+        return 1
+    fi
+    if [ ! -r "$path" ]; then
+        log ERROR "$label file is not readable: $path"
+        return 1
+    fi
+
+    mode=$(stat -c '%a' "$path" 2>/dev/null) || { log ERROR "Failed to stat $label file: $path"; return 1; }
+    owner=$(stat -c '%u' "$path" 2>/dev/null) || { log ERROR "Failed to stat $label file: $path"; return 1; }
+
+    if [ "$owner" != "0" ]; then
+        log ERROR "$label file must be owned by root: $path"
+        return 1
+    fi
+    case "$mode" in
+        400|600)
+            ;;
+        *)
+            log ERROR "$label file must be mode 600 or 400 (run: chmod 600 $path)"
+            return 1
+            ;;
+    esac
+
+    IFS= read -r secret < "$path" || true
+    secret="${secret%$'\r'}"
+    if [ -z "$secret" ]; then
+        log ERROR "$label file is empty: $path"
+        return 1
+    fi
+
+    printf '%s' "$secret"
 }
 
 generate_self_signed_cert() {
@@ -491,9 +541,17 @@ parse_arguments() {
                 PROVIDED_CONTROL_PLANE="$2"
                 shift 2
                 ;;
-            --jwt-secret)
-                PROVIDED_JWT_SECRET="$2"
+            --jwt-secret-file)
+                PROVIDED_JWT_SECRET_FILE="$2"
+                if [ -z "$PROVIDED_JWT_SECRET_FILE" ]; then
+                    log ERROR "--jwt-secret-file requires a path"
+                    exit 1
+                fi
                 shift 2
+                ;;
+            --jwt-secret)
+                log ERROR "--jwt-secret is no longer supported; put the key in a root-only file and use --jwt-secret-file PATH"
+                exit 1
                 ;;
             --commit)
                 COMMIT_REF="$2"
@@ -524,9 +582,20 @@ Options:
   --skip-build           Skip building, assume binaries already exist
   --non-interactive      Run without prompts (use defaults)
   --control-plane URL    Control plane URL (default: localhost:60443)
-  --jwt-secret SECRET    JWT secret (auto-generated if not provided)
+  --jwt-secret-file PATH Read the JWT signing key from a root-only file
+                         (auto-generated if not provided)
   --commit SHA           Install from a specific git commit SHA (e.g., e94c2e3)
   -h, --help             Show this help message
+
+Secrets are never accepted on the command line. To supply a specific JWT
+signing key, write it to a root-only file without printing it to the
+terminal or shell history:
+
+  read -rs JWT_SECRET
+  printf '%s\n' "\$JWT_SECRET" | sudo tee /root/runic-jwt-secret >/dev/null
+  sudo chmod 600 /root/runic-jwt-secret
+  unset JWT_SECRET
+  sudo $0 --jwt-secret-file /root/runic-jwt-secret
 
 Examples:
   # Interactive installation
@@ -1229,7 +1298,10 @@ show_status() {
 
     echo -e "${BOLD}Next Steps:${NC}"
     echo "  1. Access the web interface:  https://$CONTROL_PLANE_URL:$RUNIC_PORT"
-    echo "  2. Login with admin credentials"
+    echo "  2. First-run setup: retrieve the one-time secret from the server journal"
+    echo "       sudo journalctl -u $SERVICE_NAME --no-pager | grep -i 'setup secret'"
+    echo "     Complete setup from the server's loopback interface with the"
+    echo "     $SETUP_SECRET_HEADER header (see README)."
     echo "  3. Register your first firewall agent"
     echo ""
 
@@ -1299,7 +1371,14 @@ main() {
     # Pre-installation checks
     check_root
     detect_os
-    
+
+	# Load an operator-supplied signing key before any long-running install
+	# work. The key comes from a root-only file, never from argv, so it stays
+	# out of the process listing and shell history.
+	if [ -n "$PROVIDED_JWT_SECRET_FILE" ]; then
+		PROVIDED_JWT_SECRET=$(read_secret_file "$PROVIDED_JWT_SECRET_FILE" "JWT signing key") || exit 1
+	fi
+
     # Install dependencies
     install_dependencies
 

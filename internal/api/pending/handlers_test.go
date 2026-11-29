@@ -8,11 +8,14 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"runic/internal/api/common"
 	"runic/internal/api/events"
 	policiesapi "runic/internal/api/policies"
+	"runic/internal/auth"
 	"runic/internal/engine"
 	"runic/internal/store"
 	"runic/internal/testutil"
@@ -625,6 +628,314 @@ func TestHandlePushJobSSE_JobNotFound(t *testing.T) {
 	}
 }
 
+// sseTestWriter is a thread-safe http.ResponseWriter + http.Flusher that
+// records output so a streaming handler can be inspected while it runs.
+type sseTestWriter struct {
+	mu     sync.Mutex
+	header http.Header
+	body   strings.Builder
+	writes chan struct{}
+}
+
+func newSSETestWriter() *sseTestWriter {
+	return &sseTestWriter{header: make(http.Header), writes: make(chan struct{}, 8)}
+}
+
+func (w *sseTestWriter) Header() http.Header { return w.header }
+
+func (w *sseTestWriter) WriteHeader(int) {}
+
+func (w *sseTestWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	n, err := w.body.Write(p)
+	w.mu.Unlock()
+	select {
+	case w.writes <- struct{}{}:
+	default:
+	}
+	return n, err
+}
+
+func (w *sseTestWriter) Flush() {}
+
+func (w *sseTestWriter) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.body.String()
+}
+
+func (w *sseTestWriter) waitForWrite(t *testing.T) {
+	t.Helper()
+	select {
+	case <-w.writes:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for an SSE write")
+	}
+}
+
+// TestHandleFrontendSSE_RevokedSessionStopsDelivery opens the real pending
+// frontend stream through auth.Middleware, delivers an event, revokes the
+// access token, and proves a subsequent event is not written. Without the
+// per-event revalidation the revoked session would keep receiving events.
+func TestHandleFrontendSSE_RevokedSessionStopsDelivery(t *testing.T) {
+	database, cleanup := testutil.SetupTestDB(t)
+	defer cleanup()
+
+	auth.JwtKeyMu.Lock()
+	previousKey := auth.JwtKey
+	auth.JwtKey = []byte("pending-sse-revocation-test-signing-key")
+	auth.JwtKeyMu.Unlock()
+	t.Cleanup(func() {
+		auth.JwtKeyMu.Lock()
+		auth.JwtKey = previousKey
+		auth.JwtKeyMu.Unlock()
+	})
+
+	tokenStore := store.NewTokenStore(database)
+	auth.SetTokenStore(tokenStore)
+	t.Cleanup(func() { auth.SetTokenStore(nil) })
+	auth.SetSessionUserStore(nil)
+
+	token, err := auth.GenerateToken("sse-user", "viewer", auth.TokenTypeAccess, time.Hour)
+	if err != nil {
+		t.Fatalf("generate access token: %v", err)
+	}
+	claims, err := auth.ValidateToken(token)
+	if err != nil || claims == nil {
+		t.Fatalf("validate access token: %v", err)
+	}
+
+	hub := events.NewSSEHub()
+	handler := newTestHandler(database, nil, hub, nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/events", nil).WithContext(ctx)
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := newSSETestWriter()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		auth.Middleware(http.HandlerFunc(handler.HandleFrontendSSE)).ServeHTTP(w, req)
+	}()
+
+	// The handler writes the initial connected event after registering.
+	w.waitForWrite(t)
+
+	hub.NotifyFrontendPendingChangeAdded(1)
+	w.waitForWrite(t)
+	if !strings.Contains(w.String(), `"peer_id":1`) {
+		t.Fatalf("authorized stream did not receive the first event: %q", w.String())
+	}
+
+	if err := tokenStore.RevokeToken(context.Background(), claims.UniqueID, claims.ExpiresAt.Time, "access"); err != nil {
+		t.Fatalf("revoke access token: %v", err)
+	}
+
+	hub.NotifyFrontendPendingChangeAdded(2)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		cancel()
+		<-done
+		t.Fatal("frontend SSE stream did not close after the token was revoked")
+	}
+	if strings.Contains(w.String(), `"peer_id":2`) {
+		t.Fatalf("revoked stream received an event after revocation: %q", w.String())
+	}
+}
+
+// TestHandleFrontendSSE_DeletedAndDemotedSessionStopsDelivery opens the real
+// pending frontend stream through auth.Middleware with a live session user
+// store, then deletes or demotes the authenticated user while the stream is
+// open. Deleting the row breaks the live-identity lookup and demotion changes
+// the live role, so per-event revalidation must close the stream and deliver
+// no further event.
+func TestHandleFrontendSSE_DeletedAndDemotedSessionStopsDelivery(t *testing.T) {
+	auth.JwtKeyMu.Lock()
+	previousKey := auth.JwtKey
+	auth.JwtKey = []byte("pending-sse-live-user-test-signing-key")
+	auth.JwtKeyMu.Unlock()
+	t.Cleanup(func() {
+		auth.JwtKeyMu.Lock()
+		auth.JwtKey = previousKey
+		auth.JwtKeyMu.Unlock()
+	})
+
+	cases := []struct {
+		name   string
+		mutate func(t *testing.T, ctx context.Context, users *store.UserStore, userID int)
+	}{
+		{
+			name: "deleted user",
+			mutate: func(t *testing.T, ctx context.Context, users *store.UserStore, userID int) {
+				t.Helper()
+				if err := users.DeleteUser(ctx, userID); err != nil {
+					t.Fatalf("delete user: %v", err)
+				}
+			},
+		},
+		{
+			name: "demoted user",
+			mutate: func(t *testing.T, ctx context.Context, users *store.UserStore, userID int) {
+				t.Helper()
+				if err := users.UpdateUser(ctx, userID, store.UpdateUserFields{Role: "viewer"}); err != nil {
+					t.Fatalf("demote user: %v", err)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			database, cleanup := testutil.SetupTestDB(t)
+			defer cleanup()
+
+			tokenStore := store.NewTokenStore(database)
+			auth.SetTokenStore(tokenStore)
+			t.Cleanup(func() { auth.SetTokenStore(nil) })
+
+			users := store.NewUserStore(database)
+			auth.SetSessionUserStore(users)
+			t.Cleanup(func() { auth.SetSessionUserStore(nil) })
+
+			ctx := context.Background()
+			userID64, err := users.CreateUser(ctx, database, "sse-session-user", "bcrypt-hash", "", "admin")
+			if err != nil {
+				t.Fatalf("create user: %v", err)
+			}
+			user, err := users.GetUserByID(ctx, int(userID64))
+			if err != nil {
+				t.Fatalf("load user: %v", err)
+			}
+
+			token, err := auth.GenerateTokenWithIdentity(
+				user.Username, user.Role, auth.TokenTypeAccess, user.ID, user.TokenVersion, time.Hour)
+			if err != nil {
+				t.Fatalf("generate access token: %v", err)
+			}
+
+			hub := events.NewSSEHub()
+			handler := newTestHandler(database, nil, hub, nil)
+
+			reqCtx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/events", nil).WithContext(reqCtx)
+			req.Header.Set("Authorization", "Bearer "+token)
+			w := newSSETestWriter()
+
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				auth.Middleware(http.HandlerFunc(handler.HandleFrontendSSE)).ServeHTTP(w, req)
+			}()
+
+			// The handler writes the initial connected event after registering.
+			w.waitForWrite(t)
+
+			hub.NotifyFrontendPendingChangeAdded(1)
+			w.waitForWrite(t)
+			if !strings.Contains(w.String(), `"peer_id":1`) {
+				t.Fatalf("authorized stream did not receive the first event: %q", w.String())
+			}
+
+			tc.mutate(t, ctx, users, user.ID)
+
+			hub.NotifyFrontendPendingChangeAdded(2)
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				cancel()
+				<-done
+				t.Fatal("frontend SSE stream did not close after the session became invalid")
+			}
+			if strings.Contains(w.String(), `"peer_id":2`) {
+				t.Fatalf("stream received an event after the session became invalid: %q", w.String())
+			}
+		})
+	}
+}
+
+// TestHandlePushJobSSE_RevokedSessionStopsDelivery opens the real push-job
+// progress stream through auth.Middleware, delivers a progress event, revokes
+// the access token, and proves no further event is written. Without per-event
+// revalidation the revoked session would keep receiving push job progress.
+func TestHandlePushJobSSE_RevokedSessionStopsDelivery(t *testing.T) {
+	database, cleanup := testutil.SetupTestDB(t)
+	defer cleanup()
+
+	auth.JwtKeyMu.Lock()
+	previousKey := auth.JwtKey
+	auth.JwtKey = []byte("pending-push-job-sse-revocation-test-key")
+	auth.JwtKeyMu.Unlock()
+	t.Cleanup(func() {
+		auth.JwtKeyMu.Lock()
+		auth.JwtKey = previousKey
+		auth.JwtKeyMu.Unlock()
+	})
+
+	tokenStore := store.NewTokenStore(database)
+	auth.SetTokenStore(tokenStore)
+	t.Cleanup(func() { auth.SetTokenStore(nil) })
+	auth.SetSessionUserStore(nil)
+
+	token, err := auth.GenerateToken("sse-user", "viewer", auth.TokenTypeAccess, time.Hour)
+	if err != nil {
+		t.Fatalf("generate access token: %v", err)
+	}
+	claims, err := auth.ValidateToken(token)
+	if err != nil || claims == nil {
+		t.Fatalf("validate access token: %v", err)
+	}
+
+	const jobID = "push-job-sse-revocation"
+	if err := store.NewPendingStore(database).CreatePushJob(context.Background(), jobID, "admin", 1); err != nil {
+		t.Fatalf("create push job: %v", err)
+	}
+
+	hub := events.NewSSEHub()
+	handler := newTestHandler(database, nil, hub, nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/pending/push-jobs/"+jobID+"/sse", nil).WithContext(ctx)
+	req = muxVars(req, map[string]string{"job_id": jobID})
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := newSSETestWriter()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		auth.Middleware(http.HandlerFunc(handler.HandlePushJobSSE)).ServeHTTP(w, req)
+	}()
+
+	// The handler writes the initial job state after registering.
+	w.waitForWrite(t)
+
+	hub.NotifyPushJobProgress(jobID, "progress", `{"percent":50}`)
+	w.waitForWrite(t)
+	if !strings.Contains(w.String(), `"percent":50`) {
+		t.Fatalf("authorized stream did not receive the first event: %q", w.String())
+	}
+
+	if err := tokenStore.RevokeToken(context.Background(), claims.UniqueID, claims.ExpiresAt.Time, "access"); err != nil {
+		t.Fatalf("revoke access token: %v", err)
+	}
+
+	hub.NotifyPushJobProgress(jobID, "progress", `{"percent":100}`)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		cancel()
+		<-done
+		t.Fatal("push job SSE stream did not close after the token was revoked")
+	}
+	if strings.Contains(w.String(), `"percent":100`) {
+		t.Fatalf("revoked stream received an event after revocation: %q", w.String())
+	}
+}
+
 // =============================================================================
 // =============================================================================
 
@@ -961,7 +1272,99 @@ func TestGetPeerPendingChanges_PendingChangesDBError(t *testing.T) {
 // =============================================================================
 
 func TestHandlePushJobSSE_WithJobPeers(t *testing.T) {
-	t.Skip("SSE streaming blocks indefinitely - tested separately")
+	database, cleanup := testutil.SetupTestDB(t)
+	defer cleanup()
+
+	auth.JwtKeyMu.Lock()
+	previousKey := auth.JwtKey
+	auth.JwtKey = []byte("pending-push-job-sse-peers-test-key")
+	auth.JwtKeyMu.Unlock()
+	t.Cleanup(func() {
+		auth.JwtKeyMu.Lock()
+		auth.JwtKey = previousKey
+		auth.JwtKeyMu.Unlock()
+	})
+
+	tokenStore := store.NewTokenStore(database)
+	auth.SetTokenStore(tokenStore)
+	t.Cleanup(func() { auth.SetTokenStore(nil) })
+	auth.SetSessionUserStore(nil)
+
+	token, err := auth.GenerateToken("sse-user", "viewer", auth.TokenTypeAccess, time.Hour)
+	if err != nil {
+		t.Fatalf("generate access token: %v", err)
+	}
+
+	const jobID = "push-job-sse-with-peers"
+	if _, err := database.Exec("INSERT INTO peers (hostname, ip_address, agent_key, hmac_key) VALUES (?, ?, ?, ?)",
+		"peer-one", "10.0.0.1", "key1", "hmac1"); err != nil {
+		t.Fatalf("insert peer-one: %v", err)
+	}
+	if _, err := database.Exec("INSERT INTO peers (hostname, ip_address, agent_key, hmac_key) VALUES (?, ?, ?, ?)",
+		"peer-two", "10.0.0.2", "key2", "hmac2"); err != nil {
+		t.Fatalf("insert peer-two: %v", err)
+	}
+	pendingStore := store.NewPendingStore(database)
+	if err := pendingStore.CreatePushJob(context.Background(), jobID, "admin", 2); err != nil {
+		t.Fatalf("create push job: %v", err)
+	}
+	if err := pendingStore.CreatePushJobPeers(context.Background(), jobID, []struct {
+		ID       int
+		Hostname string
+	}{
+		{ID: 1, Hostname: "peer-one"},
+		{ID: 2, Hostname: "peer-two"},
+	}); err != nil {
+		t.Fatalf("create push job peers: %v", err)
+	}
+
+	hub := events.NewSSEHub()
+	handler := newTestHandler(database, nil, hub, nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/pending/push-jobs/"+jobID+"/sse", nil).WithContext(ctx)
+	req = muxVars(req, map[string]string{"job_id": jobID})
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := newSSETestWriter()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		auth.Middleware(http.HandlerFunc(handler.HandlePushJobSSE)).ServeHTTP(w, req)
+	}()
+
+	// The initial event must carry every job peer so the UI can render
+	// per-host progress before any progress event arrives.
+	w.waitForWrite(t)
+	initial := w.String()
+	for _, want := range []string{
+		"event: init",
+		`"total_peers":2`,
+		`"PeerID":1`,
+		`"Hostname":"peer-one"`,
+		`"Status":"pending"`,
+		`"PeerID":2`,
+		`"Hostname":"peer-two"`,
+	} {
+		if !strings.Contains(initial, want) {
+			t.Fatalf("initial push job event missing %q: %q", want, initial)
+		}
+	}
+
+	// A per-peer progress event must reach the stream after the init payload.
+	hub.NotifyPushJobProgress(jobID, "progress", `{"peer_id":2,"status":"delivered"}`)
+	w.waitForWrite(t)
+	if progress := w.String(); !strings.Contains(progress, `"peer_id":2,"status":"delivered"`) {
+		t.Fatalf("push job stream did not receive the peer progress event: %q", progress)
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("push job SSE stream did not close after the request context was canceled")
+	}
 }
 
 // =============================================================================

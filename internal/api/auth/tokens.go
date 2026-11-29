@@ -61,7 +61,8 @@ type TokenResponse struct {
 // GenerateTokenPair mints an access/refresh pair for an existing user. It
 // fails closed when the user cannot be loaded: issuing a token without a live
 // user row (or with a guessed role) would keep deleted users authenticated and
-// would detach tokens from the user's token_version epoch.
+// would detach tokens from the user's immutable identity and token_version
+// epoch.
 func (h *Handler) GenerateTokenPair(ctx context.Context, username string) (accessToken string, refreshToken string, err error) {
 	user, err := h.UserStore.GetUserByUsername(ctx, username)
 	if err != nil {
@@ -71,16 +72,20 @@ func (h *Handler) GenerateTokenPair(ctx context.Context, username string) (acces
 	return h.generateTokenPairForUser(&user)
 }
 
-// generateTokenPairForUser mints tokens bound to the user's live role and
-// token_version. Callers that already resolved the user (login, refresh) use
-// this to avoid a redundant lookup and to keep role/version consistent with
-// the row they validated.
+// generateTokenPairForUser mints tokens bound to the user's immutable users.id,
+// live role, and token_version. Callers that already resolved the user (login,
+// refresh) use this to avoid a redundant lookup and to keep identity, role, and
+// version consistent with the row they validated. It fails closed when the row
+// has no identity so a session can never be minted without an identity claim.
 func (h *Handler) generateTokenPairForUser(user *models.UserRow) (accessToken string, refreshToken string, err error) {
-	accessToken, err = auth.GenerateTokenWithVersion(user.Username, user.Role, auth.TokenTypeAccess, user.TokenVersion, AccessTokenTTL)
+	if user.ID <= 0 {
+		return "", "", fmt.Errorf("refuse to mint session tokens for user %q without an immutable identity", user.Username)
+	}
+	accessToken, err = auth.GenerateTokenWithIdentity(user.Username, user.Role, auth.TokenTypeAccess, user.ID, user.TokenVersion, AccessTokenTTL)
 	if err != nil {
 		return "", "", err
 	}
-	refreshToken, err = auth.GenerateTokenWithVersion(user.Username, user.Role, auth.TokenTypeRefresh, user.TokenVersion, RefreshTokenTTL)
+	refreshToken, err = auth.GenerateTokenWithIdentity(user.Username, user.Role, auth.TokenTypeRefresh, user.ID, user.TokenVersion, RefreshTokenTTL)
 	if err != nil {
 		return "", "", err
 	}

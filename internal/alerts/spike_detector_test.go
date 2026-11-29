@@ -9,6 +9,7 @@ import (
 
 	"runic/internal/common"
 	"runic/internal/db"
+	"runic/internal/store"
 	"runic/internal/testutil"
 )
 
@@ -288,13 +289,35 @@ func TestSpikeDetection_WindowFilter(t *testing.T) {
 	}
 }
 
-// TestSpikeDetection_LegacyTimestampsAfterMigration verifies that the detector
-// windows operate on canonical timestamps after the logs backfill. Raw RFC3339
-// rows sort after canonical bounds because 'T' sorts after ' ', so they must be
-// rewritten before they can age out of the window.
+// TestSpikeDetection_LegacyTimestampsAfterMigration drives the real detector
+// through its alert service to prove the legacy backfill makes aged-out rows
+// age out of the spike window. Raw RFC3339 rows sort after canonical bounds
+// because 'T' sorts after ' ', so an un-migrated legacy row would be counted as
+// recent and raise an alert. After migration it must not; a recent canonical
+// row set must still alert.
 func TestSpikeDetection_LegacyTimestampsAfterMigration(t *testing.T) {
 	logsDB, cleanup := testutil.SetupTestLogsDB(t)
 	defer cleanup()
+	mainDB, mainCleanup := testutil.SetupTestDB(t)
+	defer mainCleanup()
+
+	createTestAlertRule(t, mainDB, &AlertRule{
+		Name:                   "Blocked Spike",
+		AlertType:              AlertTypeBlockedSpike,
+		Enabled:                true,
+		ThresholdValue:         5,
+		ThresholdWindowMinutes: 5,
+		ThrottleMinutes:        15,
+	})
+
+	databaseWrapper := db.New(mainDB)
+	service := NewService(databaseWrapper, store.NewAlertStore(databaseWrapper), store.NewUserStore(databaseWrapper))
+	if err := service.Initialize(); err != nil {
+		t.Fatalf("initialize alert service: %v", err)
+	}
+
+	detector := NewSpikeDetector(logsDB, mainDB, service, newTestHostnameLookup(mainDB))
+	detector.SetThresholds(5, 5, 15)
 
 	ctx := context.Background()
 	legacyTimestamp := time.Now().Add(-10 * time.Minute).UTC().Format(time.RFC3339)
@@ -312,14 +335,15 @@ func TestSpikeDetection_LegacyTimestampsAfterMigration(t *testing.T) {
 		t.Fatalf("failed to migrate firewall log timestamps: %v", err)
 	}
 
-	if count := countDropEvents(t, logsDB, 5); count != 0 {
-		t.Errorf("expected 0 logs in 5-minute window after migrating aged-out rows, got %d", count)
+	detector.checkForSpike()
+	if got := countAlertHistory(t, mainDB); got != 0 {
+		t.Fatalf("aged-out legacy rows raised %d spike alerts, want 0", got)
 	}
 
 	insertFirewallLogs(t, logsDB, 10, 1)
-
-	if count := countDropEvents(t, logsDB, 5); count != 10 {
-		t.Errorf("expected 10 recent logs in 5-minute window, got %d", count)
+	detector.checkForSpike()
+	if got := countAlertHistory(t, mainDB); got != 1 {
+		t.Fatalf("recent canonical rows raised %d spike alerts, want 1", got)
 	}
 }
 

@@ -4,6 +4,7 @@ package identity
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -94,6 +95,16 @@ func (c *Config) NeedsRegistration() bool {
 	return !c.HasCredentials()
 }
 
+// isLoopbackHost reports whether host addresses this machine. Plaintext HTTP
+// is only acceptable for loopback hosts, where credentials never leave the host.
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 // Validate returns an error describing the first validation failure, or nil if valid.
 func (c *Config) Validate() error {
 	if c.ControlPlaneURL == "" {
@@ -109,6 +120,9 @@ func (c *Config) Validate() error {
 	}
 	if parsedURL.Host == "" {
 		return fmt.Errorf("invalid control_plane_url: missing host")
+	}
+	if parsedURL.Scheme == "http" && !isLoopbackHost(parsedURL.Hostname()) {
+		return fmt.Errorf("invalid control_plane_url: https is required for non-loopback hosts, got %q", c.ControlPlaneURL)
 	}
 
 	if c.PullIntervalSec < 0 {

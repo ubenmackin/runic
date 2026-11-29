@@ -27,13 +27,21 @@ func sessionTestServer(t *testing.T) (*sql.DB, http.Handler) {
 	return db, Middleware(handler)
 }
 
-func insertSessionTestUser(t *testing.T, db *sql.DB, username, role string) {
+// insertSessionTestUser inserts a user and returns its immutable users.id so
+// tests mint identity-bound tokens against the live row.
+func insertSessionTestUser(t *testing.T, db *sql.DB, username, role string) int {
 	t.Helper()
-	if _, err := db.Exec(
+	result, err := db.Exec(
 		"INSERT INTO users (username, password_hash, role) VALUES (?, ?, ?)",
-		username, "bcrypt_hash", role); err != nil {
+		username, "bcrypt_hash", role)
+	if err != nil {
 		t.Fatalf("insert user %q: %v", username, err)
 	}
+	id, err := result.LastInsertId()
+	if err != nil {
+		t.Fatalf("read user %q id: %v", username, err)
+	}
+	return int(id)
 }
 
 func serveBearerToken(handler http.Handler, token string) *httptest.ResponseRecorder {
@@ -46,11 +54,11 @@ func serveBearerToken(handler http.Handler, token string) *httptest.ResponseReco
 
 func TestMiddlewareAcceptsCurrentTokenVersion(t *testing.T) {
 	db, handler := sessionTestServer(t)
-	insertSessionTestUser(t, db, "currentuser", "viewer")
+	userID := insertSessionTestUser(t, db, "currentuser", "viewer")
 
-	token, err := GenerateTokenWithVersion("currentuser", "viewer", TokenTypeAccess, 1, time.Hour)
+	token, err := GenerateTokenWithIdentity("currentuser", "viewer", TokenTypeAccess, userID, 1, time.Hour)
 	if err != nil {
-		t.Fatalf("GenerateTokenWithVersion failed: %v", err)
+		t.Fatalf("GenerateTokenWithIdentity failed: %v", err)
 	}
 
 	w := serveBearerToken(handler, token)
@@ -61,11 +69,11 @@ func TestMiddlewareAcceptsCurrentTokenVersion(t *testing.T) {
 
 func TestMiddlewareRejectsStaleTokenVersion(t *testing.T) {
 	db, handler := sessionTestServer(t)
-	insertSessionTestUser(t, db, "staleuser", "admin")
+	userID := insertSessionTestUser(t, db, "staleuser", "admin")
 
-	token, err := GenerateTokenWithVersion("staleuser", "admin", TokenTypeAccess, 1, time.Hour)
+	token, err := GenerateTokenWithIdentity("staleuser", "admin", TokenTypeAccess, userID, 1, time.Hour)
 	if err != nil {
-		t.Fatalf("GenerateTokenWithVersion failed: %v", err)
+		t.Fatalf("GenerateTokenWithIdentity failed: %v", err)
 	}
 
 	// Password change: version advances, token stays at the old epoch.
@@ -81,11 +89,11 @@ func TestMiddlewareRejectsStaleTokenVersion(t *testing.T) {
 
 func TestMiddlewareRejectsVersionedTokenForDeletedUser(t *testing.T) {
 	db, handler := sessionTestServer(t)
-	insertSessionTestUser(t, db, "goneuser", "admin")
+	userID := insertSessionTestUser(t, db, "goneuser", "admin")
 
-	token, err := GenerateTokenWithVersion("goneuser", "admin", TokenTypeAccess, 1, time.Hour)
+	token, err := GenerateTokenWithIdentity("goneuser", "admin", TokenTypeAccess, userID, 1, time.Hour)
 	if err != nil {
-		t.Fatalf("GenerateTokenWithVersion failed: %v", err)
+		t.Fatalf("GenerateTokenWithIdentity failed: %v", err)
 	}
 
 	if _, err := db.Exec("DELETE FROM users WHERE username = ?", "goneuser"); err != nil {
@@ -107,9 +115,9 @@ func TestMiddlewareRejectsVersionedTokenWhenStoreUnwired(t *testing.T) {
 	SetTokenStore(store.NewTokenStore(db))
 	SetSessionUserStore(nil)
 
-	token, err := GenerateTokenWithVersion("unwireduser", "admin", TokenTypeAccess, 1, time.Hour)
+	token, err := GenerateTokenWithIdentity("unwireduser", "admin", TokenTypeAccess, 1, 1, time.Hour)
 	if err != nil {
-		t.Fatalf("GenerateTokenWithVersion failed: %v", err)
+		t.Fatalf("GenerateTokenWithIdentity failed: %v", err)
 	}
 
 	w := serveBearerToken(Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -120,15 +128,18 @@ func TestMiddlewareRejectsVersionedTokenWhenStoreUnwired(t *testing.T) {
 	}
 }
 
-func TestGenerateTokenWithVersionEmbedsVersion(t *testing.T) {
-	token, err := GenerateTokenWithVersion("epoch", "editor", TokenTypeRefresh, 7, time.Hour)
+func TestGenerateTokenWithIdentityEmbedsVersion(t *testing.T) {
+	token, err := GenerateTokenWithIdentity("epoch", "editor", TokenTypeRefresh, 7, 7, time.Hour)
 	if err != nil {
-		t.Fatalf("GenerateTokenWithVersion failed: %v", err)
+		t.Fatalf("GenerateTokenWithIdentity failed: %v", err)
 	}
 
 	claims, err := ValidateToken(token)
 	if err != nil || claims == nil {
 		t.Fatalf("ValidateToken failed: %v", err)
+	}
+	if claims.UserID != 7 {
+		t.Errorf("expected user id 7, got %d", claims.UserID)
 	}
 	if claims.TokenVersion != 7 {
 		t.Errorf("expected token version 7, got %d", claims.TokenVersion)

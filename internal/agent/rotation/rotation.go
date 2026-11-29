@@ -124,7 +124,7 @@ func (m *Manager) CheckAndRotate(ctx context.Context, currentHMACKey, currentTok
 		return "", fmt.Errorf("test new key: %w", err)
 	}
 
-	if err := m.confirmRotation(ctx, currentToken, controlPlaneURL, hostID); err != nil {
+	if err := m.confirmRotation(ctx, currentToken, rotationToken, controlPlaneURL, hostID); err != nil {
 		m.mu.Lock()
 		m.state = StateFailed
 		m.oldKey = ""
@@ -239,11 +239,16 @@ func (m *Manager) testNewKey(ctx context.Context, key string, token string, cont
 	return nil
 }
 
-func (m *Manager) confirmRotation(ctx context.Context, token string, controlPlaneURL, hostID string) error {
+// confirmRotation completes the rotation with the control plane. The rotation
+// token is presented again because the confirmation endpoint consumes it only
+// after the agent has retrieved and tested the replacement key; the retrieve
+// step leaves it live for exactly this call.
+func (m *Manager) confirmRotation(ctx context.Context, token, rotationToken, controlPlaneURL, hostID string) error {
 	url := fmt.Sprintf("%s/api/v1/agent/confirm-rotation", controlPlaneURL)
 
 	body := map[string]string{
-		"host_id": hostID,
+		"host_id":        hostID,
+		"rotation_token": rotationToken,
 	}
 
 	resp, err := common.DoJSONRequest(ctx, m.httpClient, "POST", url, body, token, "runic-agent")

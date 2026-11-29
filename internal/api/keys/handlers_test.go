@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -35,6 +36,20 @@ func setupRouter(handler *Handler) *mux.Router {
 	router.HandleFunc("/api/v1/setup-keys/{type}", handler.CreateKey).Methods("POST")
 	router.HandleFunc("/api/v1/setup-keys/{type}", handler.DeleteKey).Methods("DELETE")
 	return router
+}
+
+// failingWriteQuerier wraps a Querier and fails system_config writes so the
+// key handler's persistence-failure path can be exercised.
+type failingWriteQuerier struct {
+	db.Querier
+	failSet bool
+}
+
+func (f *failingWriteQuerier) ExecContext(ctx context.Context, query string, args ...interface{}) (sql.Result, error) {
+	if f.failSet && strings.HasPrefix(query, "INSERT OR REPLACE INTO system_config") {
+		return nil, errors.New("injected system_config set failure")
+	}
+	return f.Querier.ExecContext(ctx, query, args...)
 }
 
 func TestListKeys_Empty(t *testing.T) {
@@ -394,5 +409,44 @@ func TestDeleteKey_RejectsPreDeletionToken(t *testing.T) {
 	}
 	if markerCount != 1 {
 		t.Error("bootstrap marker should remain so the deleted key cannot be re-seeded")
+	}
+}
+
+// TestCreateKey_PersistFailureLeavesActiveKeyUnchanged proves a key-store write
+// failure returns 500 without activating a key that storage does not hold, so
+// a restart cannot silently start accepting a different signing key.
+func TestCreateKey_PersistFailureLeavesActiveKeyUnchanged(t *testing.T) {
+	testDB, cleanup := testutil.SetupTestDB(t)
+	defer cleanup()
+
+	const originalSecret = "original-jwt-secret-for-persist-failure"
+	setupJWTForHandlerTest(t, testDB, originalSecret)
+
+	// Restore the failing settings store after setupJWTForHandlerTest wired
+	// the real one, so activation fails while the key handler still runs.
+	auth.SetSettingsStore(store.NewSettingsStore(&failingWriteQuerier{Querier: testDB, failSet: true}, nil))
+
+	ks, err := store.NewKeyStore(testDB)
+	if err != nil {
+		t.Fatalf("NewKeyStore: %v", err)
+	}
+	router := setupRouter(NewHandler(ks))
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/setup-keys/jwt-secret", nil)
+	rec := httptest.NewRecorder()
+
+	router.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("CreateKey() status = %d, want %d: %s", rec.Code, http.StatusInternalServerError, rec.Body.String())
+	}
+	if activeKey := activeJWTKey(); activeKey != originalSecret {
+		t.Errorf("active JWT key = %q after failed activation, want unchanged %q", activeKey, originalSecret)
+	}
+	var stored string
+	if err := testDB.QueryRow("SELECT value FROM system_config WHERE key = ?", "jwt_secret").Scan(&stored); err != nil {
+		t.Fatalf("read persisted jwt_secret: %v", err)
+	}
+	if stored != originalSecret {
+		t.Errorf("persisted jwt_secret = %q after failed activation, want unchanged %q", stored, originalSecret)
 	}
 }

@@ -17,6 +17,13 @@ const FirewallTimestampLayout = "2006-01-02 15:04:05"
 // maxFirewallTimestampLen bounds parsing work on untrusted log input.
 const maxFirewallTimestampLen = 64
 
+// FirewallTimestampMaxFutureSkew bounds how far ahead of the server clock an
+// ingested firewall log timestamp may be. Retention deletes rows with
+// timestamp < cutoff, so a far-future value written by a compromised agent or
+// a badly skewed clock would otherwise never be removed unless the retention
+// worker also removes implausible future rows.
+const FirewallTimestampMaxFutureSkew = 5 * time.Minute
+
 // legacySyslogTimestampLayout is the traditional syslog prefix, which carries
 // no year.
 const legacySyslogTimestampLayout = "Jan _2 15:04:05"
@@ -55,8 +62,10 @@ func FormatSQLiteDatetime(s string) string {
 // zone-less layouts are interpreted as UTC. Traditional syslog timestamps omit
 // the year, which is inferred from now and rolled back one year when the result
 // would land more than a day in the future. Fractional seconds are dropped.
-// Raw inputs longer than maxFirewallTimestampLen are rejected before trimming,
-// so oversized whitespace padding cannot bypass the bound.
+// Values more than FirewallTimestampMaxFutureSkew ahead of now are rejected so
+// a compromised agent or bad clock cannot store rows that retention will never
+// delete. Raw inputs longer than maxFirewallTimestampLen are rejected before
+// trimming, so oversized whitespace padding cannot bypass the bound.
 func NormalizeFirewallTimestamp(raw string, now time.Time) (string, error) {
 	if len(raw) > maxFirewallTimestampLen {
 		return "", fmt.Errorf("firewall log timestamp exceeds %d bytes", maxFirewallTimestampLen)
@@ -75,6 +84,9 @@ func NormalizeFirewallTimestamp(raw string, now time.Time) (string, error) {
 	}
 	for _, layout := range layouts {
 		if parsed, err := time.ParseInLocation(layout, trimmed, time.UTC); err == nil {
+			if err := validateFirewallTimestampInstant(parsed, now); err != nil {
+				return "", err
+			}
 			return parsed.UTC().Format(FirewallTimestampLayout), nil
 		}
 	}
@@ -89,10 +101,23 @@ func NormalizeFirewallTimestamp(raw string, now time.Time) (string, error) {
 		if inferred.After(nowUTC.Add(24 * time.Hour)) {
 			inferred = inferred.AddDate(-1, 0, 0)
 		}
+		if err := validateFirewallTimestampInstant(inferred, now); err != nil {
+			return "", err
+		}
 		return inferred.UTC().Format(FirewallTimestampLayout), nil
 	}
 
 	return "", fmt.Errorf("unrecognized firewall log timestamp %q", raw)
+}
+
+// validateFirewallTimestampInstant rejects instants that are implausibly far
+// in the future. Past instants remain accepted: retention deletes rows older
+// than the configured window, so only future values can escape cleanup.
+func validateFirewallTimestampInstant(parsed, now time.Time) error {
+	if parsed.After(now.UTC().Add(FirewallTimestampMaxFutureSkew)) {
+		return fmt.Errorf("firewall log timestamp is more than %s in the future", FirewallTimestampMaxFutureSkew)
+	}
+	return nil
 }
 
 // FirewallTimestampCutoff formats a SQL comparison bound in

@@ -153,17 +153,8 @@ func (h *Handler) UpdateInstanceSettings(w http.ResponseWriter, r *http.Request)
 	}
 
 	if req.URL != "" {
-		parsed, err := url.Parse(req.URL)
-		if err != nil {
-			common.RespondError(w, http.StatusBadRequest, "invalid URL format")
-			return
-		}
-		if parsed.Scheme != "http" && parsed.Scheme != "https" {
-			common.RespondError(w, http.StatusBadRequest, "URL must use http or https scheme")
-			return
-		}
-		if len(req.URL) > 2048 {
-			common.RespondError(w, http.StatusBadRequest, "URL exceeds maximum length of 2048 characters")
+		if err := validateInstanceOrigin(req.URL); err != nil {
+			common.RespondError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 	}
@@ -182,6 +173,36 @@ func (h *Handler) RegisterRoutes(r *mux.Router) {
 	r.HandleFunc("/logs", h.UpdateLogSettings).Methods("PUT")
 	r.HandleFunc("/instance", h.GetInstanceSettings).Methods("GET")
 	r.HandleFunc("/instance", h.UpdateInstanceSettings).Methods("PUT")
+}
+
+// validateInstanceOrigin requires the admin-configured instance URL to be an
+// http(s) origin with an optional base path. Query strings, fragments, and
+// userinfo are rejected because no consumer preserves them and they are the
+// parts most useful for turning a stored URL into HTML or link injection.
+func validateInstanceOrigin(raw string) error {
+	if len(raw) > 2048 {
+		return errors.New("URL exceeds maximum length of 2048 characters")
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return errors.New("invalid URL format")
+	}
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return errors.New("URL must use http or https scheme")
+	}
+	if parsed.Host == "" {
+		return errors.New("URL must include a host")
+	}
+	if parsed.User != nil {
+		return errors.New("URL must not include user information")
+	}
+	if parsed.RawQuery != "" || parsed.ForceQuery {
+		return errors.New("URL must not include a query string")
+	}
+	if parsed.Fragment != "" || parsed.RawFragment != "" {
+		return errors.New("URL must not include a fragment")
+	}
+	return nil
 }
 
 func getRetentionLabel(days int) string {
