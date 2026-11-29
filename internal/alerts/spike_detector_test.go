@@ -2,16 +2,20 @@
 package alerts
 
 import (
+	"context"
 	"database/sql"
 	"testing"
 	"time"
 
+	"runic/internal/common"
+	"runic/internal/db"
+	"runic/internal/store"
 	"runic/internal/testutil"
 )
 
 func insertFirewallLogs(t *testing.T, db *sql.DB, count int, peerID int) {
 	t.Helper()
-	now := time.Now().UTC().Format("2006-01-02 15:04:05")
+	now := common.FirewallTimestampCutoff(time.Now())
 	for i := 0; i < count; i++ {
 		_, err := db.Exec(`
 			INSERT INTO firewall_logs (timestamp, peer_id, peer_hostname, event_type, source_ip, dest_ip, source_port, dest_port, protocol, action, details)
@@ -25,7 +29,7 @@ func insertFirewallLogs(t *testing.T, db *sql.DB, count int, peerID int) {
 
 func insertFirewallLogsWithTimestamp(t *testing.T, db *sql.DB, count int, peerID int, timestamp time.Time) {
 	t.Helper()
-	ts := timestamp.UTC().Format("2006-01-02 15:04:05")
+	ts := common.FirewallTimestampCutoff(timestamp)
 	for i := 0; i < count; i++ {
 		_, err := db.Exec(`
 			INSERT INTO firewall_logs (timestamp, peer_id, peer_hostname, event_type, source_ip, dest_ip, source_port, dest_port, protocol, action, details)
@@ -39,7 +43,7 @@ func insertFirewallLogsWithTimestamp(t *testing.T, db *sql.DB, count int, peerID
 
 func countDropEvents(t *testing.T, db *sql.DB, windowMinutes int) int {
 	t.Helper()
-	cutoff := time.Now().Add(-time.Duration(windowMinutes) * time.Minute).UTC().Format("2006-01-02 15:04:05")
+	cutoff := common.FirewallTimestampCutoff(time.Now().Add(-time.Duration(windowMinutes) * time.Minute))
 	var count int
 	err := db.QueryRow(`
 		SELECT COUNT(*)
@@ -282,6 +286,64 @@ func TestSpikeDetection_WindowFilter(t *testing.T) {
 	spikeDetected := countNew >= detector.threshold
 	if !spikeDetected {
 		t.Error("expected spike to be detected for recent logs inside window")
+	}
+}
+
+// TestSpikeDetection_LegacyTimestampsAfterMigration drives the real detector
+// through its alert service to prove the legacy backfill makes aged-out rows
+// age out of the spike window. Raw RFC3339 rows sort after canonical bounds
+// because 'T' sorts after ' ', so an un-migrated legacy row would be counted as
+// recent and raise an alert. After migration it must not; a recent canonical
+// row set must still alert.
+func TestSpikeDetection_LegacyTimestampsAfterMigration(t *testing.T) {
+	logsDB, cleanup := testutil.SetupTestLogsDB(t)
+	defer cleanup()
+	mainDB, mainCleanup := testutil.SetupTestDB(t)
+	defer mainCleanup()
+
+	createTestAlertRule(t, mainDB, &AlertRule{
+		Name:                   "Blocked Spike",
+		AlertType:              AlertTypeBlockedSpike,
+		Enabled:                true,
+		ThresholdValue:         5,
+		ThresholdWindowMinutes: 5,
+		ThrottleMinutes:        15,
+	})
+
+	databaseWrapper := db.New(mainDB)
+	service := NewService(databaseWrapper, store.NewAlertStore(databaseWrapper), store.NewUserStore(databaseWrapper))
+	if err := service.Initialize(); err != nil {
+		t.Fatalf("initialize alert service: %v", err)
+	}
+
+	detector := NewSpikeDetector(logsDB, mainDB, service, newTestHostnameLookup(mainDB))
+	detector.SetThresholds(5, 5, 15)
+
+	ctx := context.Background()
+	legacyTimestamp := time.Now().Add(-10 * time.Minute).UTC().Format(time.RFC3339)
+	for i := 0; i < 20; i++ {
+		_, err := logsDB.Exec(`
+			INSERT INTO firewall_logs (timestamp, peer_id, peer_hostname, event_type, source_ip, dest_ip, source_port, dest_port, protocol, action, details)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`, legacyTimestamp, 1, "test-peer", "DROP", "192.168.1.100", "10.0.0.1", 12345, 80, "TCP", "DROP", "legacy timestamp")
+		if err != nil {
+			t.Fatalf("failed to insert legacy firewall log: %v", err)
+		}
+	}
+
+	if _, _, err := db.MigrateFirewallLogTimestamps(ctx, logsDB); err != nil {
+		t.Fatalf("failed to migrate firewall log timestamps: %v", err)
+	}
+
+	detector.checkForSpike()
+	if got := countAlertHistory(t, mainDB); got != 0 {
+		t.Fatalf("aged-out legacy rows raised %d spike alerts, want 0", got)
+	}
+
+	insertFirewallLogs(t, logsDB, 10, 1)
+	detector.checkForSpike()
+	if got := countAlertHistory(t, mainDB); got != 1 {
+		t.Fatalf("recent canonical rows raised %d spike alerts, want 1", got)
 	}
 }
 

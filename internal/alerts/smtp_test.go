@@ -3,9 +3,20 @@ package alerts
 
 import (
 	"bufio"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"html"
+	"io"
+	"log/slog"
+	"math/big"
 	"net"
 	"strings"
 	"sync"
@@ -2707,5 +2718,315 @@ func TestSend_HandshakeWithoutDoubleHello(t *testing.T) {
 	}
 	if !strings.Contains(gotData, "hello body") {
 		t.Errorf("stub did not receive message body; data: %q", gotData)
+	}
+}
+
+// TestSMTPSendRequiresSTARTTLSWhenUseTLS proves UseTLS fails closed when the
+// server does not advertise STARTTLS, instead of silently sending plaintext.
+func TestSMTPSendRequiresSTARTTLSWhenUseTLS(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("failed to start loopback SMTP stub: %v", err)
+	}
+	defer ln.Close()
+	addr := ln.Addr().String()
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		t.Fatalf("split loopback address: %v", err)
+	}
+
+	var mu sync.Mutex
+	var verbs []string
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		reader := bufio.NewReader(conn)
+		writer := bufio.NewWriter(conn)
+		if _, err := writer.WriteString("220 fake ESMTP ready\r\n"); err != nil {
+			return
+		}
+		if err := writer.Flush(); err != nil {
+			return
+		}
+		for {
+			line, err := reader.ReadString('\n')
+			if err != nil {
+				return
+			}
+			trimmed := strings.TrimRight(line, "\r\n")
+			verb := strings.ToUpper(strings.SplitN(strings.TrimSpace(trimmed), " ", 2)[0])
+			mu.Lock()
+			verbs = append(verbs, verb)
+			mu.Unlock()
+			switch verb {
+			case "EHLO", "HELO":
+				// Deliberately omit the STARTTLS extension.
+				_, _ = writer.WriteString("250-fake greets client\r\n250-8BITMIME\r\n250 OK\r\n")
+			case "QUIT":
+				_, _ = writer.WriteString("221 Bye\r\n")
+				_ = writer.Flush()
+				return
+			default:
+				_, _ = writer.WriteString("502 unimplemented\r\n")
+			}
+			if err := writer.Flush(); err != nil {
+				return
+			}
+		}
+	}()
+
+	sender := NewSMTPSender(&SMTPConfig{
+		Host:        host,
+		FromAddress: "alerts@example.com",
+		Enabled:     true,
+		UseTLS:      true,
+	}, nil, nil)
+
+	sendErr := sender.sendWithTLS(context.Background(), addr, nil, "alerts@example.com", []string{"recipient@example.com"}, []byte("Subject: test\r\n\r\nbody"))
+	if sendErr == nil {
+		t.Fatal("expected STARTTLS requirement error, got nil")
+	}
+	if !strings.Contains(sendErr.Error(), "STARTTLS") {
+		t.Fatalf("expected STARTTLS requirement error, got %v", sendErr)
+	}
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for SMTP stub to finish")
+	}
+
+	mu.Lock()
+	gotVerbs := append([]string(nil), verbs...)
+	mu.Unlock()
+	for _, verb := range gotVerbs {
+		if verb == "MAIL" || verb == "RCPT" || verb == "DATA" {
+			t.Fatalf("client continued the plaintext conversation despite UseTLS: %v", gotVerbs)
+		}
+	}
+}
+
+// TestSMTPSendClosesTLSConnectionOnClientFailure proves the SMTPS branch does
+// not leak the raw TLS connection when smtp.NewClient rejects the server
+// greeting. The stub completes the TLS handshake, then sends a non-220 greeting
+// so client creation fails; the server must observe the client closing the
+// connection instead of leaving it open until the test times out.
+func TestSMTPSendClosesTLSConnectionOnClientFailure(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate test key: %v", err)
+	}
+	template := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "127.0.0.1"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	certDER, err := x509.CreateCertificate(rand.Reader, template, template, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("create test certificate: %v", err)
+	}
+	parsedCert, err := x509.ParseCertificate(certDER)
+	if err != nil {
+		t.Fatalf("parse test certificate: %v", err)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(parsedCert)
+
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		Certificates: []tls.Certificate{{Certificate: [][]byte{certDER}, PrivateKey: priv}},
+	})
+	if err != nil {
+		t.Fatalf("start loopback TLS stub: %v", err)
+	}
+	defer ln.Close()
+
+	serverObserved := make(chan error, 1)
+	go func() {
+		conn, acceptErr := ln.Accept()
+		if acceptErr != nil {
+			serverObserved <- acceptErr
+			return
+		}
+		defer conn.Close()
+		// A non-220 greeting makes smtp.NewClient return after tls.Dial has
+		// already succeeded, which is the path that previously leaked conn.
+		if _, writeErr := conn.Write([]byte("554 not an SMTP server\r\n")); writeErr != nil {
+			serverObserved <- writeErr
+			return
+		}
+		if deadlineErr := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); deadlineErr != nil {
+			serverObserved <- deadlineErr
+			return
+		}
+		_, readErr := conn.Read(make([]byte, 1))
+		if errors.Is(readErr, io.EOF) {
+			readErr = nil
+		}
+		serverObserved <- readErr
+	}()
+
+	addr := ln.Addr().String()
+	port := ln.Addr().(*net.TCPAddr).Port
+
+	sender := &SMTPSender{
+		config: SMTPConfig{
+			Host:        "127.0.0.1",
+			Port:        port,
+			FromAddress: "alerts@example.com",
+			Enabled:     true,
+			UseSMTPS:    true,
+		},
+		logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+		tlsConfig: &tls.Config{RootCAs: roots, ServerName: "127.0.0.1"},
+	}
+
+	sendErr := sender.sendWithTLS(context.Background(), addr, nil, "alerts@example.com", []string{"recipient@example.com"}, []byte("Subject: test\r\n\r\nbody"))
+	if sendErr == nil {
+		t.Fatal("expected SMTPS client creation to fail, got nil")
+	}
+	if !strings.Contains(sendErr.Error(), "failed to create SMTP client over TLS") {
+		t.Fatalf("expected client creation error, got %v", sendErr)
+	}
+
+	select {
+	case observedErr := <-serverObserved:
+		if observedErr != nil {
+			t.Fatalf("server did not observe the failed SMTPS connection closing: %v", observedErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for the failed SMTPS connection to close")
+	}
+}
+
+// TestSMTPSendRespectsDeadlines proves a stalled SMTP server cannot block a
+// send past the dial and conversation deadlines.
+func TestSMTPSendRespectsDeadlines(t *testing.T) {
+	tests := []struct {
+		name  string
+		stall func(conn net.Conn)
+	}{
+		{
+			name: "stalled greeting",
+			stall: func(conn net.Conn) {
+				// Never send the 220 greeting.
+				_, _ = io.Copy(io.Discard, conn)
+			},
+		},
+		{
+			name: "stalled command response",
+			stall: func(conn net.Conn) {
+				_, _ = conn.Write([]byte("220 fake ESMTP ready\r\n"))
+				reader := bufio.NewReader(conn)
+				// Read the EHLO and never answer it.
+				_, _ = reader.ReadString('\n')
+				_, _ = io.Copy(io.Discard, conn)
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("failed to start loopback SMTP stub: %v", err)
+			}
+			defer ln.Close()
+
+			stubDone := make(chan struct{})
+			go func() {
+				defer close(stubDone)
+				conn, acceptErr := ln.Accept()
+				if acceptErr != nil {
+					return
+				}
+				defer conn.Close()
+				tt.stall(conn)
+			}()
+
+			config := SMTPConfig{
+				Host:        "127.0.0.1",
+				FromAddress: "alerts@example.com",
+				Enabled:     true,
+			}
+			sender := &SMTPSender{
+				config:      config,
+				logger:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+				dialTimeout: 100 * time.Millisecond,
+				ioTimeout:   100 * time.Millisecond,
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+
+			start := time.Now()
+			err = sender.sendWithTLS(ctx, ln.Addr().String(), nil, "alerts@example.com", []string{"recipient@example.com"}, []byte("Subject: test\r\n\r\nbody"))
+			elapsed := time.Since(start)
+
+			if err == nil {
+				t.Fatal("expected send to fail against a stalled server, got nil")
+			}
+			if elapsed > 2*time.Second {
+				t.Errorf("send took %v against a stalled server, want deadline-bounded completion", elapsed)
+			}
+
+			select {
+			case <-stubDone:
+			case <-time.After(2 * time.Second):
+				t.Error("stub did not observe the client closing the connection")
+			}
+		})
+	}
+}
+
+// TestAlertEmailEscapesInstanceURL proves the admin-configured instance URL is
+// HTML attribute-escaped at the alert email sink instead of being interpolated
+// raw.
+func TestAlertEmailEscapesInstanceURL(t *testing.T) {
+	sender := &SMTPSender{}
+
+	event := &AlertEvent{
+		Type:      AlertTypePeerOffline,
+		PeerName:  "test-peer",
+		PeerID:    1,
+		Timestamp: time.Now(),
+	}
+
+	payloads := []string{
+		`https://runic.example/"><img src=x onerror=alert(1)>`,
+		`https://runic.example/?next="><script>alert(1)</script>`,
+		`https://runic.example/' onmouseover='alert(1)`,
+	}
+
+	for i, payload := range payloads {
+		wantEscaped := html.EscapeString(payload + "/settings")
+
+		t.Run(fmt.Sprintf("payload_%d", i), func(t *testing.T) {
+			body := sender.generateAlertHTML(event, payload)
+			assertEscapedInstanceURL(t, body, wantEscaped)
+		})
+	}
+}
+
+func assertEscapedInstanceURL(t *testing.T, body, wantEscaped string) {
+	t.Helper()
+	for _, raw := range []string{"<img src=x", "<script>", "' onmouseover='"} {
+		if strings.Contains(body, raw) {
+			t.Errorf("email body contains unescaped instance URL markup %q", raw)
+		}
+	}
+	if !strings.Contains(body, wantEscaped) {
+		t.Errorf("email body missing escaped instance URL %q", wantEscaped)
 	}
 }

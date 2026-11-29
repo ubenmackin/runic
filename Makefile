@@ -75,7 +75,7 @@ test: test-go test-web
 # Go backend testing with race detection and coverage
 test-go:
 	@echo "$(GREEN)Running Go tests...$(NC)"
-	$(GOTEST) -v -race -cover ./...
+	$(GOTEST) -race -cover ./...
 
 # React frontend testing
 test-web:

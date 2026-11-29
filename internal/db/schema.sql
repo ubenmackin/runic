@@ -1,9 +1,20 @@
 CREATE TABLE IF NOT EXISTS users (
+    -- id is the immutable session identity. AUTOINCREMENT guarantees SQLite
+    -- never reuses a deleted user's id, so a token bound to it cannot be
+    -- revived by re-creating the same username.
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     username TEXT UNIQUE NOT NULL,
     password_hash TEXT NOT NULL,
     email TEXT DEFAULT '',
     role TEXT NOT NULL DEFAULT 'viewer' CHECK(role IN ('admin', 'editor', 'viewer')),
+    -- token_version is the user's session epoch. CreateUser allocates a fresh
+    -- random 62-bit value at account creation instead of relying on this
+    -- default; a password change bumps it. Every user token embeds the version
+    -- it was minted under, and the auth middleware and refresh handler reject
+    -- tokens whose version no longer matches, so a password change, user
+    -- deletion, or delete/re-create of the same username revokes all
+    -- outstanding sessions.
+    token_version INTEGER NOT NULL DEFAULT 1,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -170,6 +181,9 @@ CREATE INDEX IF NOT EXISTS idx_reg_tokens_active ON registration_tokens(used_at,
 -- of the token is persisted; the raw token is shown once at creation time.
 -- Deleting a user cascades to their tokens. PATs are independent of the JWT
 -- signing key so jwt_secret rotation never invalidates them.
+-- token_version is the owning user's session epoch at creation time. Lookup
+-- requires it to equal users.token_version, so a password change revokes every
+-- PAT minted under the previous credential epoch.
 CREATE TABLE IF NOT EXISTS user_api_tokens (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -179,6 +193,7 @@ CREATE TABLE IF NOT EXISTS user_api_tokens (
     expires_at DATETIME,
     last_used_at DATETIME,
     is_revoked INTEGER NOT NULL DEFAULT 0,
+    token_version INTEGER NOT NULL DEFAULT 0,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
 );
@@ -193,6 +208,11 @@ CREATE TABLE IF NOT EXISTS system_config (
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
+
+-- Fresh databases already enforce the session identity model, so the one-time
+-- pre-identity session cutover in migrations only needs to run for databases
+-- that predate it.
+INSERT OR IGNORE INTO system_config (key, value) VALUES ('session_identity_migrated', '1');
 
 CREATE TABLE IF NOT EXISTS push_jobs (
     id TEXT PRIMARY KEY,

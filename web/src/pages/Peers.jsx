@@ -325,10 +325,14 @@ const handleUpdateAgent = useCallback((peer) => {
   setCopied(false)
   }
 
-  // Generate agent install command
+  // Generate agent install command. The token is entered at a silent prompt so
+  // it never appears in argv or shell history.
   const controlPlaneUrl = window.location.origin
   const agentInstallCommand = selectedToken
-    ? `curl -sL https://raw.githubusercontent.com/ubenmackin/runic/main/scripts/install-agent.sh | sudo bash -s -- ${controlPlaneUrl} ${selectedToken}`
+    ? `read -rs RUNIC_REGISTRATION_TOKEN
+export RUNIC_REGISTRATION_TOKEN
+curl -sL https://raw.githubusercontent.com/ubenmackin/runic/main/scripts/install-agent.sh | sudo -E bash -s -- ${controlPlaneUrl}
+unset RUNIC_REGISTRATION_TOKEN`
     : `# Select or generate a registration token first`
 
   const copyToClipboard = async () => {
@@ -1308,7 +1312,7 @@ title={groups.slice(maxVisible).join(', ')}
                                                                                         placeholder="Select an existing token..."
                                                                                 />
                                                                                 <p className="text-xs text-gray-400 dark:text-amber-muted mt-1 italic">
-                                                                                        Note: Only the full token value can be used in install commands. Generate a new token if you don&apos;t have the full value.
+                                                                                        Note: The installer prompts for the full token value. Generate a new token if you don&apos;t have the full value.
                                                                                 </p>
                                                                         </div>
                                                                 )}
@@ -1371,7 +1375,7 @@ title={groups.slice(maxVisible).join(', ')}
                     <>
                       <div className="relative">
                         <pre className="bg-gray-900 text-gray-100 p-4 rounded-none text-sm overflow-x-hidden whitespace-pre-wrap break-all pr-12">
-                          <code>{`curl -sL https://raw.githubusercontent.com/ubenmackin/runic/main/scripts/install-agent.sh | sudo bash -s -- ${controlPlaneUrl} ${selectedToken}`}</code>
+                          <code>{agentInstallCommand}</code>
                         </pre>
                         <button
                           onClick={copyToClipboard}

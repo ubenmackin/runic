@@ -158,8 +158,13 @@ func TestStringFlagValidation(t *testing.T) {
 			wantErr bool
 		}{
 			{
-				name:    "valid http URL",
+				name:    "invalid http URL - non-loopback requires https",
 				url:     "http://example.com",
+				wantErr: true,
+			},
+			{
+				name:    "valid http URL - loopback",
+				url:     "http://127.0.0.1:60443",
 				wantErr: false,
 			},
 			{

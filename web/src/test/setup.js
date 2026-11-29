@@ -94,3 +94,7 @@ Object.defineProperty(window, 'localStorage', {
 // Mock URL.createObjectURL and URL.revokeObjectURL (needed for file handling)
 URL.createObjectURL = () => 'blob:mock-url'
 URL.revokeObjectURL = () => {}
+
+// Mock canvas context lookup (jsdom has no canvas backend, so a real call emits
+// a "not implemented" notice; chart code already handles a missing context)
+HTMLCanvasElement.prototype.getContext = () => null

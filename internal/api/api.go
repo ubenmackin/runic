@@ -4,6 +4,7 @@ package api
 import (
 	"context"
 	"database/sql"
+	"net"
 	"net/http"
 	"time"
 
@@ -33,7 +34,6 @@ import (
 	"runic/internal/common/log"
 	"runic/internal/common/version"
 	"runic/internal/crypto"
-	dbpkg "runic/internal/db"
 	"runic/internal/engine"
 	"runic/internal/logcleanup"
 	"runic/internal/metrics"
@@ -83,11 +83,6 @@ type API struct {
 // NewAPI creates a new API instance. logsDB is the already-initialized logs database connection.
 // logsDBPath is the path to the logs database (for settings/clear-logs).
 func NewAPI(db *sql.DB, compiler *engine.Compiler, logsDB *sql.DB, logsDBPath string, alertService *alerts.Service, encryptor *crypto.Encryptor) *API {
-	// Migration: Copy existing firewall_logs to logs DB if needed
-	if _, err := dbpkg.MigrateLogsFromMainDB(context.Background(), db, logsDB); err != nil {
-		log.Warn("log migration failed (existing logs will remain in main DB)", "error", err)
-	}
-
 	sseHub := events.NewSSEHub()
 	changeWorker := common.NewChangeWorker(sseHub, db)
 	pushWorker := common.NewPushWorker(db, compiler, alertService, sseHub)
@@ -120,6 +115,9 @@ func NewAPI(db *sql.DB, compiler *engine.Compiler, logsDB *sql.DB, logsDBPath st
 	// authenticate through the shared auth middleware with live role lookup.
 	auth.SetPATStore(userTokenStore)
 	auth.SetPATUserStore(userStore)
+	// Wire per-user token version checks so password changes and account
+	// deletion revoke outstanding access tokens on the next request.
+	auth.SetSessionUserStore(userStore)
 	return &API{
 		Compiler:     compiler,
 		DB:           db,
@@ -223,7 +221,9 @@ func (a *API) RegisterRoutes(r *mux.Router, downloadsDir string) {
 	// API routes have their own stricter CSP
 	apiRouter.Use(CSPForAPI())
 
-	// Health, Readiness, and Metrics endpoints (no authentication required)
+	// Health and readiness are public. Metrics exposes process, request, peer,
+	// and policy telemetry, so MetricsHandler serves it only to loopback
+	// callers.
 	r.HandleFunc("/health", HealthHandler).Methods("GET")
 	r.HandleFunc("/ready", ReadyHandler(a.DB)).Methods("GET")
 	r.Handle("/metrics", MetricsHandler()).Methods("GET")
@@ -248,10 +248,21 @@ func (a *API) RegisterRoutes(r *mux.Router, downloadsDir string) {
 	// burst rarely reaches this ceiling.
 	a.DownloadRateLimiter = middleware.NewRateLimiter(60, time.Minute)
 	// PAT creation is rate-limited like login to bound credential minting.
+	// The limiter is keyed on the TCP peer (StrictMiddleware) and the
+	// spoofable proxy headers are stripped at the route, so rotating
+	// X-Forwarded-For/X-Real-IP cannot mint a fresh bucket per request.
 	a.TokenRateLimiter = middleware.NewRateLimiter(5, time.Minute)
 
+	// First-run setup stays public so an operator with no account can reach
+	// it, but HandleSetupPOST only mints the bootstrap administrator for a
+	// loopback TCP peer that also presents the one-time setup secret printed
+	// to the server journal. The TCP peer alone is insufficient: a same-host
+	// reverse proxy also connects from loopback. The POST route deliberately
+	// leaves forwarding headers intact so the handler can identify proxied
+	// bootstrap attempts, while the per-IP limiter keys on
+	// common.RemoteAddrIP and remains spoof-proof.
 	apiRouter.Handle("/setup", stripSpoofableProxyHeaders(http.HandlerFunc(a.Auth.HandleSetupGET))).Methods("GET")
-	apiRouter.Handle("/setup", stripSpoofableProxyHeaders(http.HandlerFunc(a.Auth.HandleSetupPOST))).Methods("POST")
+	apiRouter.HandleFunc("/setup", a.Auth.HandleSetupPOST).Methods("POST")
 
 	// Login is brute-force sensitive: the 5/min sliding-window limiter and the
 	// 5-attempt/15-minute per-username+per-IP lockout (see
@@ -265,7 +276,17 @@ func (a *API) RegisterRoutes(r *mux.Router, downloadsDir string) {
 	// Token refresh (public - uses refresh token, not access token)
 	// Protected by cookie presence check + IP rate limiting keyed on
 	// RemoteAddrIP so header rotation cannot bypass the 10/min limit.
-	apiRouter.Handle("/auth/refresh", RequireRefreshCookie()(stripSpoofableProxyHeaders(a.RefreshRateLimiter.StrictMiddleware(http.HandlerFunc(a.Auth.HandleRefreshPOST))))).Methods("POST")
+	apiRouter.Handle(authhandlers.RefreshRoutePath, RequireRefreshCookie()(stripSpoofableProxyHeaders(a.RefreshRateLimiter.StrictMiddleware(http.HandlerFunc(a.Auth.HandleRefreshPOST))))).Methods("POST")
+
+	// Logout is public: the access token cookie expires after one hour while
+	// the refresh token cookie lives for seven days, so requiring a valid
+	// access token would make logout unreachable and leave the refresh jti
+	// valid for an attacker holding a copy. The handler revokes the presented
+	// refresh jti and clears both cookies even when the access token is
+	// expired or absent, and still revokes a live access token when one is
+	// presented. Rate limited on RemoteAddrIP with the same header-stripping
+	// hardening as the other auth endpoints.
+	apiRouter.Handle(authhandlers.LogoutRoutePath, stripSpoofableProxyHeaders(a.LogoutRateLimiter.StrictMiddleware(http.HandlerFunc(a.Auth.HandleLogoutPOST)))).Methods("POST")
 
 	// Agent registration stays public (new peers hold no JWT yet) but the
 	// handler requires a fresh single-use token or proof of possession for
@@ -274,14 +295,13 @@ func (a *API) RegisterRoutes(r *mux.Router, downloadsDir string) {
 	// bypass it.
 	apiRouter.Handle("/agent/register", stripSpoofableProxyHeadersForRegister(a.RegisterRateLimiter.StrictMiddleware(http.HandlerFunc(a.Agents.RegisterAgent)))).Methods("POST")
 
-	// Protected routes (require JWT authentication)
+	// Protected routes (require JWT authentication). Cookie-authenticated
+	// mutations also require a same-origin Origin/Referer: SameSite=Strict
+	// does not separate sibling subdomains or ports, so a same-site page could
+	// otherwise drive state changes with the victim's cookie.
 	protected := apiRouter.NewRoute().Subrouter()
 	protected.Use(auth.Middleware)
-
-	// Logout is authenticated so brute force is out of scope, but it stays
-	// rate-limited on RemoteAddrIP for abuse bounding with the same
-	// header-stripping hardening as the other auth endpoints.
-	protected.Handle("/auth/logout", stripSpoofableProxyHeaders(a.LogoutRateLimiter.StrictMiddleware(http.HandlerFunc(a.Auth.HandleLogoutPOST)))).Methods("POST")
+	protected.Use(RequireSameOriginForMutations)
 
 	authViewer := protected.PathPrefix("/auth").Subrouter()
 	a.Auth.RegisterRoutes(authViewer)
@@ -318,14 +338,17 @@ func (a *API) RegisterRoutes(r *mux.Router, downloadsDir string) {
 
 	// User API tokens (PATs), self-service on the protected subrouter so any
 	// role may manage its own tokens. Creation is rate-limited like login and
-	// request bodies are capped at 1MB inside the handler.
+	// request bodies are capped at 1MB inside the handler. The limiter uses the
+	// spoof-proof TCP peer key (StrictMiddleware) with spoofable proxy headers
+	// stripped first, so X-Forwarded-For/X-Real-IP rotation cannot create a
+	// fresh bucket per request or seed an oversized map key.
 	if a.UserTokens != nil {
 		protected.HandleFunc("/users/me/tokens", a.UserTokens.ListTokens).Methods("GET")
-		protected.Handle("/users/me/tokens", a.TokenRateLimiter.Middleware(http.HandlerFunc(a.UserTokens.CreateToken))).Methods("POST")
+		protected.Handle("/users/me/tokens", stripSpoofableProxyHeaders(a.TokenRateLimiter.StrictMiddleware(http.HandlerFunc(a.UserTokens.CreateToken)))).Methods("POST")
 		protected.HandleFunc("/users/me/tokens/{id:[0-9]+}", a.UserTokens.RevokeToken).Methods("DELETE")
 		// Legacy aliases without the /me/ segment (same self semantics).
 		protected.HandleFunc("/users/tokens", a.UserTokens.ListTokens).Methods("GET")
-		protected.Handle("/users/tokens", a.TokenRateLimiter.Middleware(http.HandlerFunc(a.UserTokens.CreateToken))).Methods("POST")
+		protected.Handle("/users/tokens", stripSpoofableProxyHeaders(a.TokenRateLimiter.StrictMiddleware(http.HandlerFunc(a.UserTokens.CreateToken)))).Methods("POST")
 		protected.HandleFunc("/users/tokens/{token_id:[0-9]+}", a.UserTokens.RevokeToken).Methods("DELETE")
 	}
 
@@ -339,7 +362,7 @@ func (a *API) RegisterRoutes(r *mux.Router, downloadsDir string) {
 	// Admin equivalents for managing another user's tokens (e.g. llm_agent).
 	if a.UserTokens != nil {
 		admin.HandleFunc("/users/{id:[0-9]+}/tokens", a.UserTokens.ListTokens).Methods("GET")
-		admin.Handle("/users/{id:[0-9]+}/tokens", a.TokenRateLimiter.Middleware(http.HandlerFunc(a.UserTokens.CreateToken))).Methods("POST")
+		admin.Handle("/users/{id:[0-9]+}/tokens", stripSpoofableProxyHeaders(a.TokenRateLimiter.StrictMiddleware(http.HandlerFunc(a.UserTokens.CreateToken)))).Methods("POST")
 		admin.HandleFunc("/users/{id:[0-9]+}/tokens/{token_id:[0-9]+}", a.UserTokens.RevokeToken).Methods("DELETE")
 	}
 
@@ -350,6 +373,11 @@ func (a *API) RegisterRoutes(r *mux.Router, downloadsDir string) {
 	admin.HandleFunc("/registration-tokens", a.Agents.ListRegistrationTokens).Methods("GET")
 	admin.HandleFunc("/registration-tokens", a.Agents.GenerateRegistrationToken).Methods("POST")
 	admin.HandleFunc("/registration-tokens/{id:[0-9]+}", a.Agents.RevokeRegistrationToken).Methods("DELETE")
+
+	// Key rotation mints replacement HMAC material that can be exchanged for
+	// agent credentials through the HMAC-proof re-registration path, so it is
+	// admin-only (the UI already gates it behind isAdmin).
+	admin.HandleFunc("/peers/{id:[0-9]+}/rotate-key", a.Peers.RotatePeerKey).Methods("POST")
 
 	settingsAdmin := admin.PathPrefix("/settings").Subrouter()
 	a.Settings.RegisterRoutes(settingsAdmin)
@@ -513,8 +541,23 @@ func ReadyHandler(db *sql.DB) http.HandlerFunc {
 	}
 }
 
+// MetricsHandler serves Prometheus metrics only to direct loopback callers.
+// The registry exposes process, request, peer, and policy telemetry, so
+// exposing it anonymously on the network would leak fleet and API information.
+// A same-host reverse proxy also connects from loopback, so requests carrying
+// forwarding headers are rejected as well; remote collectors must scrape
+// through a localhost tunnel or run on the server host.
 func MetricsHandler() http.Handler {
-	return metrics.Handler()
+	promHandler := metrics.Handler()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ip := net.ParseIP(common.RemoteAddrIP(r))
+		proxied := r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("X-Real-IP") != ""
+		if ip == nil || !ip.IsLoopback() || proxied {
+			common.RespondError(w, http.StatusForbidden, "metrics are only available directly from the server's loopback interface")
+			return
+		}
+		promHandler.ServeHTTP(w, r)
+	})
 }
 
 func metricsMiddleware(next http.Handler) http.Handler {

@@ -7,6 +7,38 @@ import (
 	"testing"
 )
 
+func TestValidateControlPlaneURL(t *testing.T) {
+	tests := []struct {
+		name    string
+		url     string
+		wantErr bool
+	}{
+		{name: "https remote host", url: "https://runic.home.lan:60443"},
+		{name: "https remote IP", url: "https://192.168.1.10:60443"},
+		{name: "http localhost", url: "http://localhost:8080"},
+		{name: "http loopback IPv4", url: "http://127.0.0.1:8080"},
+		{name: "http loopback IPv6", url: "http://[::1]:8080"},
+		{name: "http remote host", url: "http://runic.home.lan:60443", wantErr: true},
+		{name: "http remote IP", url: "http://192.168.1.10:60443", wantErr: true},
+		{name: "http public host", url: "http://example.com", wantErr: true},
+		{name: "unsupported scheme", url: "ftp://runic.home.lan:60443", wantErr: true},
+		{name: "missing host", url: "https://", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &Config{ControlPlaneURL: tt.url}
+			err := cfg.Validate()
+			if tt.wantErr && err == nil {
+				t.Errorf("Validate() = nil, want error for %q", tt.url)
+			}
+			if !tt.wantErr && err != nil {
+				t.Errorf("Validate() = %v, want nil for %q", err, tt.url)
+			}
+		})
+	}
+}
+
 func TestDefaultConfig(t *testing.T) {
 	cfg := DefaultConfig()
 

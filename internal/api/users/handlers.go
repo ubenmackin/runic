@@ -81,6 +81,9 @@ func validateCreateUserRequest(ctx context.Context, req *CreateUserRequest) erro
 	if req.Username == "" {
 		return common.NewHTTPError(http.StatusBadRequest, "Username is required")
 	}
+	if len(req.Username) > store.MaxUsernameLength {
+		return common.NewHTTPError(http.StatusBadRequest, "Username must be 253 bytes or fewer")
+	}
 	if req.Password == "" {
 		return common.NewHTTPError(http.StatusBadRequest, "Password is required")
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -331,6 +332,107 @@ func TestCheckAndRecordFailure_LockoutDuration(t *testing.T) {
 	if lockedUntil.Before(expectedMin) || lockedUntil.After(expectedMax) {
 		t.Errorf("lockedUntil %v not within expected range [%v, %v]",
 			lockedUntil, expectedMin, expectedMax)
+	}
+}
+
+func TestRateLimitKeyBounded(t *testing.T) {
+	key := getRateLimitKey(strings.Repeat("a", 1<<20), "198.51.100.1")
+	if len(key) > maxRateLimitKeyLength {
+		t.Fatalf("rate limit key length = %d, want <= %d", len(key), maxRateLimitKeyLength)
+	}
+}
+
+func TestCheckAndRecordFailure_BoundsOversizedInput(t *testing.T) {
+	ResetRateLimitStore()
+
+	oversizedUsername := strings.Repeat("u", 1<<20)
+	oversizedAddr := strings.Repeat("1", 1<<20)
+	if err := CheckAndRecordFailure(context.Background(), oversizedUsername, oversizedAddr); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	rateLimitMutex.Lock()
+	defer rateLimitMutex.Unlock()
+	if len(rateLimitStore) == 0 {
+		t.Fatal("expected a bounded entry in the failure store")
+	}
+	for key := range rateLimitStore {
+		if len(key) > maxRateLimitKeyLength {
+			t.Fatalf("store key length = %d, want <= %d", len(key), maxRateLimitKeyLength)
+		}
+	}
+	for username, keys := range rateLimitByUser {
+		if len(username) > maxUsernameLength {
+			t.Fatalf("reverse-index username length = %d, want <= %d", len(username), maxUsernameLength)
+		}
+		for _, key := range keys {
+			if len(key) > maxRateLimitKeyLength {
+				t.Fatalf("reverse-index key length = %d, want <= %d", len(key), maxRateLimitKeyLength)
+			}
+		}
+	}
+}
+
+func TestCleanupEvictsColonUsernameFromReverseIndex(t *testing.T) {
+	ResetRateLimitStore()
+
+	username := "user:with:colons"
+	remoteAddr := "203.0.113.44"
+	for i := 0; i < maxFailedAttempts; i++ {
+		if err := CheckAndRecordFailure(context.Background(), username, remoteAddr); err != nil {
+			t.Fatalf("failure %d: %v", i+1, err)
+		}
+	}
+
+	// Force the lockout into the past so the next cleanup is eligible.
+	key := getRateLimitKey(username, remoteAddr)
+	rateLimitMutex.Lock()
+	rateLimitStore[key].lockedUntil = time.Now().Add(-time.Minute)
+	rateLimitMutex.Unlock()
+
+	CleanupStaleEntries()
+
+	rateLimitMutex.Lock()
+	defer rateLimitMutex.Unlock()
+	if _, exists := rateLimitStore[key]; exists {
+		t.Fatal("expected the expired entry to be evicted from the primary store")
+	}
+	if keys, exists := rateLimitByUser[username]; exists {
+		t.Fatalf("expected reverse-index entry for %q to be evicted, got %v", username, keys)
+	}
+}
+
+func TestCheckAndRecordFailure_CapsEntryCount(t *testing.T) {
+	ResetRateLimitStore()
+
+	// Fill the store to capacity with already-idle entries.
+	rateLimitMutex.Lock()
+	for i := 0; i < maxRateLimitEntries; i++ {
+		key := fmt.Sprintf("filler%d:127.0.0.1", i)
+		rateLimitStore[key] = &rateLimitEntry{
+			username: fmt.Sprintf("filler%d", i),
+			lastSeen: time.Now().Add(-2 * lockoutDuration),
+		}
+		rateLimitByUser[fmt.Sprintf("filler%d", i)] = []string{key}
+	}
+	rateLimitMutex.Unlock()
+
+	if err := CheckAndRecordFailure(context.Background(), "newuser", "127.0.0.2"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	rateLimitMutex.Lock()
+	defer rateLimitMutex.Unlock()
+	if len(rateLimitStore) > maxRateLimitEntries {
+		t.Fatalf("failure store grew to %d entries, want <= %d", len(rateLimitStore), maxRateLimitEntries)
+	}
+	if _, exists := rateLimitStore[getRateLimitKey("newuser", "127.0.0.2")]; !exists {
+		t.Fatal("expected the new entry to be recorded after evicting the oldest")
+	}
+	// The store cap and reverse index must stay in sync: exactly one filler
+	// was evicted to make room for the new username.
+	if len(rateLimitByUser) != len(rateLimitStore) {
+		t.Fatalf("reverse index has %d usernames, store has %d entries", len(rateLimitByUser), len(rateLimitStore))
 	}
 }
 

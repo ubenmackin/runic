@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -12,6 +13,12 @@ import (
 
 	"runic/internal/common/log"
 )
+
+// maxClientIPLen bounds any client-IP string used as a rate-limit key. An IPv6
+// literal is at most 45 bytes, so 64 leaves room for a host and a port while
+// preventing an attacker-controlled header (or a malformed RemoteAddr) from
+// seeding a multi-megabyte map key.
+const maxClientIPLen = 64
 
 func RespondJSON(w http.ResponseWriter, status int, data interface{}) {
 	w.Header().Set("Content-Type", "application/json")
@@ -61,13 +68,22 @@ func GetClientIP(r *http.Request) string {
 	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
 		// X-Forwarded-For may contain multiple IPs; the first is the original client.
 		if ip := strings.TrimSpace(strings.SplitN(xff, ",", 2)[0]); ip != "" {
-			return ip
+			return capClientIP(ip)
 		}
 	}
 	if realIP := r.Header.Get("X-Real-IP"); realIP != "" {
-		return strings.TrimSpace(realIP)
+		return capClientIP(strings.TrimSpace(realIP))
 	}
-	return r.RemoteAddr
+	return capClientIP(r.RemoteAddr)
+}
+
+// capClientIP truncates an untrusted client-IP string to a fixed bound so it
+// can safely be used as an in-memory rate-limit key.
+func capClientIP(ip string) string {
+	if len(ip) > maxClientIPLen {
+		return ip[:maxClientIPLen]
+	}
+	return ip
 }
 
 // RemoteAddrIP returns the host portion of r.RemoteAddr (stripping any port)
@@ -80,8 +96,57 @@ func GetClientIP(r *http.Request) string {
 // behind a shared reverse proxy share one bucket, which is acceptable for
 // rare operations like login/registration (5-10/min).
 func RemoteAddrIP(r *http.Request) string {
-	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil && host != "" {
-		return host
+	host := r.RemoteAddr
+	if h, _, err := net.SplitHostPort(r.RemoteAddr); err == nil && h != "" {
+		host = h
 	}
-	return r.RemoteAddr
+	return capClientIP(host)
+}
+
+// SameOriginRequest reports whether a state-changing request carries an
+// Origin (or, when Origin is absent, a Referer) that names the same scheme,
+// host, and port as the request. Browsers send Origin on cross-site and
+// same-site POSTs, so a foreign value is a cross-site request forgery attempt:
+// SameSite=Strict still sends cookies to sibling subdomains and other ports,
+// and CORS blocks only the response, not the side effect. A mixed scheme is a
+// different origin: an HTTPS request never accepts an `http://<same-host>`
+// Origin, and vice versa; a scheme's default port is normalized so
+// `https://host` and `https://host:443` compare equal. Requests with neither
+// header are non-browser clients (CLI, automation) and are allowed; login CSRF
+// requires a browser, which always sends at least one of them for a form POST.
+// This is the shared origin check for login/setup, protected API mutations,
+// and the log-stream WebSocket handshake.
+func SameOriginRequest(r *http.Request) bool {
+	raw := strings.TrimSpace(r.Header.Get("Origin"))
+	if raw == "" {
+		raw = strings.TrimSpace(r.Header.Get("Referer"))
+	}
+	if raw == "" {
+		return true
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || u.Scheme == "" {
+		return false
+	}
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	if !strings.EqualFold(u.Scheme, scheme) {
+		return false
+	}
+	return strings.EqualFold(normalizeOriginHost(u.Host, scheme), normalizeOriginHost(r.Host, scheme))
+}
+
+// normalizeOriginHost strips a scheme's default port so Origin and Host
+// compare equal when one omits ":443"/":80".
+func normalizeOriginHost(host, scheme string) string {
+	h, port, err := net.SplitHostPort(host)
+	if err != nil {
+		return strings.ToLower(host)
+	}
+	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+		return strings.ToLower(h)
+	}
+	return strings.ToLower(host)
 }

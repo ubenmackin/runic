@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"regexp"
 	"time"
 
 	"runic/internal/common/log"
@@ -259,6 +260,28 @@ func UpdateSessionStatus(ctx context.Context, database db.Querier, sessionID int
 	return err
 }
 
+// maxGeneratedPolicyNameLength mirrors the name limit enforced by
+// apicommon.ValidateName, which the apply boundary calls before inserting an
+// imported policy.
+const maxGeneratedPolicyNameLength = 100
+
+// policyNameDisallowed matches any run of characters outside the generated
+// policy-name allowlist. iptables port specifications such as "80,443" and
+// "1000:2000" contain characters that are valid in iptables syntax but not in
+// a Runic policy name, so they are collapsed to a single hyphen.
+var policyNameDisallowed = regexp.MustCompile(`[^a-zA-Z0-9_\- ]+`)
+
+// sanitizePolicyName normalizes a generated name to the policy-name
+// allowlist and caps it at the API's length bound, so a multi-port or
+// port-range rule produces a valid name instead of aborting the import.
+func sanitizePolicyName(name string) string {
+	name = policyNameDisallowed.ReplaceAllString(name, "-")
+	if len(name) > maxGeneratedPolicyNameLength {
+		name = name[:maxGeneratedPolicyNameLength]
+	}
+	return name
+}
+
 func generatePolicyName(rule *iptparse.ParsedRule) string {
 	action := rule.Target
 	proto := rule.Protocol
@@ -269,5 +292,5 @@ func generatePolicyName(rule *iptparse.ParsedRule) string {
 	if port == "" {
 		port = "any"
 	}
-	return fmt.Sprintf("Imported-%s-%s-%s-%s", rule.Chain, proto, port, action)
+	return sanitizePolicyName(fmt.Sprintf("Imported-%s-%s-%s-%s", rule.Chain, proto, port, action))
 }

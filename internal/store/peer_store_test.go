@@ -3,8 +3,12 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"os"
 	"testing"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
 
 	"runic/internal/db"
 
@@ -407,5 +411,209 @@ func TestUpdatePeerHeartbeatPreservesHasIPSetOnNil(t *testing.T) {
 	}
 	if got := readHasIPSet(); got != 1 {
 		t.Errorf("has_ipset after explicit true = %d, want 1", got)
+	}
+}
+
+// TestGetPeerAuthStatusByHostname verifies the agent-auth lookup exposes the
+// is_manual flag used to reject manual peers at agent endpoints, and still
+// distinguishes a missing peer via sql.ErrNoRows.
+func TestGetPeerAuthStatusByHostname(t *testing.T) {
+	store, cleanup := setupTestDB(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	d := store.db
+
+	agentRes, err := d.ExecContext(ctx,
+		`INSERT INTO peers (hostname, ip_address, agent_key, hmac_key, is_manual) VALUES (?, ?, ?, ?, 0)`,
+		"agent-peer", "10.0.0.1", "agent-key-1", "hmac-key-1")
+	if err != nil {
+		t.Fatalf("insert agent peer: %v", err)
+	}
+	agentID, err := agentRes.LastInsertId()
+	if err != nil {
+		t.Fatalf("agent peer id: %v", err)
+	}
+
+	manualRes, err := d.ExecContext(ctx,
+		`INSERT INTO peers (hostname, ip_address, agent_key, hmac_key, is_manual) VALUES (?, ?, ?, ?, 1)`,
+		"manual-peer", "10.0.0.2", "manual-key-1", "manual-hmac-1")
+	if err != nil {
+		t.Fatalf("insert manual peer: %v", err)
+	}
+	manualID, err := manualRes.LastInsertId()
+	if err != nil {
+		t.Fatalf("manual peer id: %v", err)
+	}
+
+	gotID, isManual, err := store.GetPeerAuthStatusByHostname(ctx, "agent-peer")
+	if err != nil {
+		t.Fatalf("agent lookup: %v", err)
+	}
+	if gotID != int(agentID) || isManual {
+		t.Errorf("agent lookup = (%d, %v), want (%d, false)", gotID, isManual, agentID)
+	}
+
+	gotID, isManual, err = store.GetPeerAuthStatusByHostname(ctx, "manual-peer")
+	if err != nil {
+		t.Fatalf("manual lookup: %v", err)
+	}
+	if gotID != int(manualID) || !isManual {
+		t.Errorf("manual lookup = (%d, %v), want (%d, true)", gotID, isManual, manualID)
+	}
+
+	if _, _, err := store.GetPeerAuthStatusByHostname(ctx, "missing-peer"); !errors.Is(err, sql.ErrNoRows) {
+		t.Errorf("missing lookup error = %v, want sql.ErrNoRows", err)
+	}
+}
+
+// TestGetPeerHMACKeyRejectsManualPeer verifies manual peers never expose HMAC
+// key material through the agent-credential accessor.
+func TestGetPeerHMACKeyRejectsManualPeer(t *testing.T) {
+	store, cleanup := setupTestDB(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	d := store.db
+
+	res, err := d.ExecContext(ctx,
+		`INSERT INTO peers (hostname, ip_address, agent_key, hmac_key, is_manual) VALUES (?, ?, ?, ?, 1)`,
+		"manual-peer", "10.0.0.2", "manual-key-1", "manual-hmac-1")
+	if err != nil {
+		t.Fatalf("insert manual peer: %v", err)
+	}
+	manualID, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("manual peer id: %v", err)
+	}
+
+	if _, err := store.GetPeerHMACKey(ctx, int(manualID)); !errors.Is(err, ErrPeerIsManual) {
+		t.Errorf("manual GetPeerHMACKey error = %v, want ErrPeerIsManual", err)
+	}
+
+	res, err = d.ExecContext(ctx,
+		`INSERT INTO peers (hostname, ip_address, agent_key, hmac_key, is_manual) VALUES (?, ?, ?, ?, 0)`,
+		"agent-peer", "10.0.0.3", "agent-key-1", "agent-hmac-1")
+	if err != nil {
+		t.Fatalf("insert agent peer: %v", err)
+	}
+	agentID, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("agent peer id: %v", err)
+	}
+
+	key, err := store.GetPeerHMACKey(ctx, int(agentID))
+	if err != nil {
+		t.Fatalf("agent GetPeerHMACKey: %v", err)
+	}
+	if key != "agent-hmac-1" {
+		t.Errorf("agent HMAC key = %q, want agent-hmac-1", key)
+	}
+}
+
+// TestUpdatePeerReRegistrationRejectsManualPeer verifies the store refuses to
+// rotate agent credentials for a manual peer even if a caller bypasses the
+// handler-level guard.
+func TestUpdatePeerReRegistrationRejectsManualPeer(t *testing.T) {
+	store, cleanup := setupTestDB(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	d := store.db
+
+	res, err := d.ExecContext(ctx,
+		`INSERT INTO peers (hostname, ip_address, agent_key, hmac_key, agent_token, is_manual, status) VALUES (?, ?, ?, ?, ?, 1, 'offline')`,
+		"manual-peer", "10.0.0.2", "manual-key-1", "manual-hmac-1", "old-token")
+	if err != nil {
+		t.Fatalf("insert manual peer: %v", err)
+	}
+	manualID, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("manual peer id: %v", err)
+	}
+
+	if err := store.UpdatePeerReRegistration(ctx, int(manualID), "new-token", "", false, nil); !errors.Is(err, ErrPeerIsManual) {
+		t.Errorf("manual re-registration error = %v, want ErrPeerIsManual", err)
+	}
+
+	var storedToken string
+	if err := d.QueryRowContext(ctx, `SELECT agent_token FROM peers WHERE id = ?`, manualID).Scan(&storedToken); err != nil {
+		t.Fatalf("query agent_token: %v", err)
+	}
+	if storedToken != "old-token" {
+		t.Errorf("manual peer agent_token = %q, want unchanged old-token", storedToken)
+	}
+}
+
+// TestDeletePeer_RevokesAgentTokenJTI verifies DeletePeer revokes the stored
+// agent JWT's jti in the same transaction so a deleted peer's token cannot
+// authenticate or re-register against a peer later created with the same
+// hostname.
+func TestDeletePeer_RevokesAgentTokenJTI(t *testing.T) {
+	store, cleanup := setupTestDB(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	token := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"sub":  "host-deleted-peer",
+		"type": "agent",
+		"jti":  "deleted-peer-jti",
+		"iat":  now.Unix(),
+		"exp":  now.Add(72 * time.Hour).Unix(),
+	})
+	signed, err := token.SignedString([]byte("test-agent-secret"))
+	if err != nil {
+		t.Fatalf("sign agent token: %v", err)
+	}
+
+	res, err := store.db.ExecContext(ctx,
+		`INSERT INTO peers (hostname, ip_address, agent_key, agent_token, hmac_key, status) VALUES (?, ?, ?, ?, ?, 'offline')`,
+		"deleted-peer", "10.0.0.1", "agent-key-1", signed, "hmac-key-1")
+	if err != nil {
+		t.Fatalf("insert peer: %v", err)
+	}
+	peerID, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("peer id: %v", err)
+	}
+
+	if err := store.DeletePeer(ctx, int(peerID)); err != nil {
+		t.Fatalf("DeletePeer: %v", err)
+	}
+
+	var count int
+	if err := store.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM revoked_tokens WHERE unique_id = ?`, "deleted-peer-jti").Scan(&count); err != nil {
+		t.Fatalf("query revoked_tokens: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("revoked_tokens rows for deleted peer jti = %d, want 1", count)
+	}
+
+	var tokenType, expiresAt string
+	row := store.db.QueryRowContext(ctx,
+		`SELECT token_type, expires_at FROM revoked_tokens WHERE unique_id = ?`, "deleted-peer-jti")
+	if err := row.Scan(&tokenType, &expiresAt); err != nil {
+		t.Fatalf("query revocation entry: %v", err)
+	}
+	if tokenType != "agent" {
+		t.Errorf("revoked token_type = %q, want agent", tokenType)
+	}
+	exp, err := time.Parse(time.RFC3339, expiresAt)
+	if err != nil {
+		t.Fatalf("parse revocation expires_at %q: %v", expiresAt, err)
+	}
+	if !exp.After(time.Now()) {
+		t.Errorf("revocation expires_at = %s, want in the future", expiresAt)
+	}
+
+	if err := store.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM peers WHERE id = ?`, peerID).Scan(&count); err != nil {
+		t.Fatalf("query peers: %v", err)
+	}
+	if count != 0 {
+		t.Error("peer row still exists after delete")
 	}
 }

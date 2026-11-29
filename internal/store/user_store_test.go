@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"os"
+	"strings"
 	"testing"
 
 	"runic/internal/db"
@@ -75,6 +76,33 @@ func TestUserStore_CreateUser(t *testing.T) {
 	}
 	if id == 0 {
 		t.Error("expected non-zero user ID")
+	}
+}
+
+// TestUserStore_CreateUser_RejectsOversizedUsername pins the store-side half
+// of the username cap: a name longer than the login/setup limit would create an
+// account that can never authenticate, so creation must reject it.
+func TestUserStore_CreateUser_RejectsOversizedUsername(t *testing.T) {
+	store, _, cleanup := setupUserStoreTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	username := strings.Repeat("a", MaxUsernameLength+1)
+	if _, err := store.CreateUser(ctx, nil, username, "hash", "", "viewer"); err == nil {
+		t.Fatal("expected CreateUser to reject a username over MaxUsernameLength")
+	}
+
+	var count int
+	if err := store.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM users WHERE username = ?", username).Scan(&count); err != nil {
+		t.Fatalf("count users: %v", err)
+	}
+	if count != 0 {
+		t.Errorf("oversized username was persisted %d times", count)
+	}
+
+	// The boundary value itself is valid.
+	if _, err := store.CreateUser(ctx, nil, strings.Repeat("a", MaxUsernameLength), "hash", "", "viewer"); err != nil {
+		t.Errorf("CreateUser rejected a username at MaxUsernameLength: %v", err)
 	}
 }
 
@@ -411,6 +439,165 @@ func TestUserStore_UpdateUser_PasswordOnly(t *testing.T) {
 	}
 	if user.Role != "viewer" {
 		t.Errorf("expected role unchanged, got %q", user.Role)
+	}
+}
+
+func TestUserStore_GetUserByUsername_ReturnsTokenVersion(t *testing.T) {
+	store, _, cleanup := setupUserStoreTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	if _, err := store.CreateUser(ctx, nil, "versionuser", "hash", "", "viewer"); err != nil {
+		t.Fatalf("CreateUser failed: %v", err)
+	}
+
+	user, err := store.GetUserByUsername(ctx, "versionuser")
+	if err != nil {
+		t.Fatalf("GetUserByUsername failed: %v", err)
+	}
+	// CreateUser allocates a random session epoch instead of leaving the
+	// schema default, so a re-created username can never inherit it.
+	if user.TokenVersion < 2 {
+		t.Errorf("expected a creation-allocated session epoch >= 2, got %d", user.TokenVersion)
+	}
+}
+
+// TestUserStore_SessionIdentityChangesAcrossDeleteAndRecreate pins the store
+// half of the deletion invariant: re-creating a deleted username must produce a
+// new immutable id and a new session epoch so outstanding tokens cannot match
+// the replacement row.
+func TestUserStore_SessionIdentityChangesAcrossDeleteAndRecreate(t *testing.T) {
+	store, _, cleanup := setupUserStoreTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	firstID, err := store.CreateUser(ctx, nil, "recreated", "hash", "", "admin")
+	if err != nil {
+		t.Fatalf("CreateUser failed: %v", err)
+	}
+	first, err := store.GetUserByUsername(ctx, "recreated")
+	if err != nil {
+		t.Fatalf("GetUserByUsername failed: %v", err)
+	}
+
+	if err := store.DeleteUser(ctx, int(firstID)); err != nil {
+		t.Fatalf("DeleteUser failed: %v", err)
+	}
+
+	secondID, err := store.CreateUser(ctx, nil, "recreated", "hash", "", "admin")
+	if err != nil {
+		t.Fatalf("re-create user failed: %v", err)
+	}
+	second, err := store.GetUserByUsername(ctx, "recreated")
+	if err != nil {
+		t.Fatalf("GetUserByUsername after re-create failed: %v", err)
+	}
+
+	if secondID == firstID {
+		t.Errorf("re-created user reused the deleted user's id %d", firstID)
+	}
+	if second.ID == first.ID {
+		t.Errorf("re-created user reused the deleted user's row id %d", first.ID)
+	}
+	if second.TokenVersion == first.TokenVersion {
+		t.Errorf("re-created user reused the deleted user's session epoch %d", first.TokenVersion)
+	}
+	if second.TokenVersion < 2 {
+		t.Errorf("expected a creation-allocated session epoch >= 2, got %d", second.TokenVersion)
+	}
+}
+
+func TestUserStore_UpdateUser_PasswordChangeBumpsTokenVersion(t *testing.T) {
+	store, _, cleanup := setupUserStoreTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	id, err := store.CreateUser(ctx, nil, "epochuser", "old_hash", "", "viewer")
+	if err != nil {
+		t.Fatalf("CreateUser failed: %v", err)
+	}
+
+	before, err := store.GetUserByUsername(ctx, "epochuser")
+	if err != nil {
+		t.Fatalf("GetUserByUsername failed: %v", err)
+	}
+
+	if err := store.UpdateUser(ctx, int(id), UpdateUserFields{PasswordHash: "new_hash"}); err != nil {
+		t.Fatalf("UpdateUser failed: %v", err)
+	}
+
+	after, err := store.GetUserByUsername(ctx, "epochuser")
+	if err != nil {
+		t.Fatalf("GetUserByUsername failed: %v", err)
+	}
+	if after.TokenVersion != before.TokenVersion+1 {
+		t.Errorf("expected token_version %d after password change, got %d", before.TokenVersion+1, after.TokenVersion)
+	}
+}
+
+func TestUserStore_UpdateUser_NonPasswordDoesNotBumpTokenVersion(t *testing.T) {
+	store, _, cleanup := setupUserStoreTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	id, err := store.CreateUser(ctx, nil, "stableepoch", "hash", "old@example.com", "viewer")
+	if err != nil {
+		t.Fatalf("CreateUser failed: %v", err)
+	}
+
+	before, err := store.GetUserByID(ctx, int(id))
+	if err != nil {
+		t.Fatalf("GetUserByID failed: %v", err)
+	}
+
+	if err := store.UpdateUser(ctx, int(id), UpdateUserFields{
+		Email: "new@example.com",
+		Role:  "editor",
+	}); err != nil {
+		t.Fatalf("UpdateUser failed: %v", err)
+	}
+
+	after, err := store.GetUserByID(ctx, int(id))
+	if err != nil {
+		t.Fatalf("GetUserByID failed: %v", err)
+	}
+	if after.TokenVersion != before.TokenVersion {
+		t.Errorf("expected token_version unchanged at %d, got %d", before.TokenVersion, after.TokenVersion)
+	}
+}
+
+// TestUserStore_UpdateUser_RoleChange pins the store-side half of live role
+// enforcement: a role change is persisted without bumping token_version
+// because the auth middleware authorizes with the live role on the next
+// request instead of relying on session revocation.
+func TestUserStore_UpdateUser_RoleChange(t *testing.T) {
+	store, _, cleanup := setupUserStoreTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	id, err := store.CreateUser(ctx, nil, "roleuser", "hash", "", "admin")
+	if err != nil {
+		t.Fatalf("CreateUser failed: %v", err)
+	}
+
+	before, err := store.GetUserByID(ctx, int(id))
+	if err != nil {
+		t.Fatalf("GetUserByID failed: %v", err)
+	}
+
+	if err := store.UpdateUser(ctx, int(id), UpdateUserFields{Role: "viewer"}); err != nil {
+		t.Fatalf("UpdateUser failed: %v", err)
+	}
+
+	after, err := store.GetUserByID(ctx, int(id))
+	if err != nil {
+		t.Fatalf("GetUserByID failed: %v", err)
+	}
+	if after.Role != "viewer" {
+		t.Errorf("expected role %q after demotion, got %q", "viewer", after.Role)
+	}
+	if after.TokenVersion != before.TokenVersion {
+		t.Errorf("expected token_version unchanged at %d after role change, got %d", before.TokenVersion, after.TokenVersion)
 	}
 }
 

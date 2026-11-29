@@ -1,10 +1,15 @@
 import { useState, useEffect } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useMutation } from '@tanstack/react-query'
-import { api } from '../api/client'
+import { api, BASE } from '../api/client'
 import { useAuthStore } from '../store'
 import { useSetup } from '../contexts/SetupContext'
 import InlineError from '../components/InlineError'
+
+// SETUP_SECRET_HEADER mirrors the backend's X-Runic-Setup-Secret requirement:
+// first-run setup must prove the caller can read the one-time secret printed to
+// the server journal, so the header cannot be added by the shared JSON client.
+const SETUP_SECRET_HEADER = 'X-Runic-Setup-Secret'
 
 export default function Login({ mode }) {
   const { needsSetup, loading } = useSetup()
@@ -12,6 +17,7 @@ export default function Login({ mode }) {
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
   const [confirmPassword, setConfirmPassword] = useState('')
+  const [setupSecret, setSetupSecret] = useState('')
   const [error, setError] = useState('')
   const login = useAuthStore(s => s.login)
   const navigate = useNavigate()
@@ -40,9 +46,22 @@ export default function Login({ mode }) {
   })
 
   const setupMutation = useMutation({
-    mutationFn: () => {
+    mutationFn: async () => {
       if (password !== confirmPassword) throw new Error('Passwords do not match')
-      return api.post('/setup', { username, password })
+      const res = await fetch(`${BASE}/setup`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          [SETUP_SECRET_HEADER]: setupSecret,
+        },
+        body: JSON.stringify({ username, password }),
+      })
+      const payload = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        throw new Error(payload.error || 'Setup failed')
+      }
+      return payload
     },
     onSuccess: async () => {
       await login()
@@ -117,6 +136,23 @@ export default function Login({ mode }) {
                   required
                   className="w-full px-3 py-2 border border-gray-300 dark:border-gray-border rounded-none bg-white dark:bg-charcoal-darkest text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-runic-500"
                 />
+              </div>
+            )}
+            {isSetup && (
+              <div>
+                <label className="block text-sm font-medium text-gray-700 dark:text-amber-primary mb-1">
+                  Setup Secret
+                </label>
+                <input
+                  type="password"
+                  value={setupSecret}
+                  onChange={e => setSetupSecret(e.target.value)}
+                  required
+                  className="w-full px-3 py-2 border border-gray-300 dark:border-gray-border rounded-none bg-white dark:bg-charcoal-darkest text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-runic-500"
+                />
+                <p className="text-xs text-gray-500 dark:text-amber-muted mt-1">
+                  The one-time setup secret printed to the server journal on first boot.
+                </p>
               </div>
             )}
             <InlineError message={error} />

@@ -139,6 +139,9 @@ func main() {
 	// Pass CLI-provided URL to agent (will be merged with config file URL in loadConfig)
 	// If no CLI URL, check environment variable
 	cliURL := resolveControlPlaneURL(controlPlaneURL)
+	if err := validateStartupConfig(*configPath, cliURL); err != nil {
+		runiclog.Fatal("Config validation failed", "error", err)
+	}
 	a := agent.New(*configPath, cliURL)
 
 	// Context that cancels on SIGINT/SIGTERM
@@ -273,6 +276,24 @@ func validateConfig(cfg *identity.Config) error {
 	}
 
 	return nil
+}
+
+// validateStartupConfig validates the effective control plane URL before the
+// agent connects anywhere. It mirrors loadConfig's precedence (a populated
+// config file value wins over the CLI/env override). A missing URL is left to
+// the agent's startup check so the operator sees the existing diagnostic.
+func validateStartupConfig(configPath, cliURL string) error {
+	cfg, err := identity.LoadConfig(configPath)
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
+	if cfg.ControlPlaneURL == "" {
+		cfg.ControlPlaneURL = cliURL
+	}
+	if cfg.ControlPlaneURL == "" {
+		return nil
+	}
+	return cfg.Validate()
 }
 
 func uninstallAgent(purge bool) error {

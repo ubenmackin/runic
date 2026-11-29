@@ -3,6 +3,8 @@ package alerts
 
 import (
 	"context"
+	"html"
+	"strings"
 	"testing"
 	"time"
 
@@ -915,5 +917,31 @@ func TestGenerateDigest_WithDigestDate(t *testing.T) {
 	expectedDate := time.Now().Format("2006-01-02")
 	if digest.DigestDate != expectedDate {
 		t.Errorf("expected digest_date %q, got %q", expectedDate, digest.DigestDate)
+	}
+}
+
+// TestDigestEmailEscapesInstanceURL proves the digest footer HTML-attribute
+// escapes the admin-configured instance URL before interpolating it into the
+// settings href.
+func TestDigestEmailEscapesInstanceURL(t *testing.T) {
+	generator := &DigestGenerator{}
+	digest := &AlertDigest{
+		UserID:     1,
+		DigestDate: "2026-11-27",
+		AlertCount: 0,
+	}
+	now := time.Now()
+	summary := &DigestSummary{
+		TimeRange: TimeRange{Start: now.Add(-24 * time.Hour), End: now},
+	}
+
+	payload := `https://runic.example/"><img src=x onerror=alert(1)>`
+	body := generator.generateDigestHTML(digest, summary, payload)
+
+	if strings.Contains(body, "<img src=x") {
+		t.Error("digest body contains unescaped instance URL markup")
+	}
+	if !strings.Contains(body, html.EscapeString(payload+"/settings")) {
+		t.Error("digest body is missing the escaped instance URL")
 	}
 }

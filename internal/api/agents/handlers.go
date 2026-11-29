@@ -103,8 +103,10 @@ func validateAllIPs(ips []string) error {
 // ValidatePlainIP (CIDR rejected), unlike CIDR-capable peer fields via
 // ValidatePeerCIDR. Returns (true, "") if valid, or (false, reason) if invalid.
 func (e *LogEvent) Validate() (bool, string) {
-	if e.Timestamp != "" && !isValidLogTimestamp(e.Timestamp) {
-		return false, fmt.Sprintf("invalid timestamp: %s", e.Timestamp)
+	if e.Timestamp != "" {
+		if _, err := runiccommon.NormalizeFirewallTimestamp(e.Timestamp, time.Now()); err != nil {
+			return false, fmt.Sprintf("invalid timestamp: %s", runiccommon.TruncateString(e.Timestamp, maxLoggedReasonLen))
+		}
 	}
 	if e.SrcIP != "" && common.ValidatePlainIP(e.SrcIP) != nil {
 		return false, fmt.Sprintf("invalid src_ip: %s", e.SrcIP)
@@ -133,31 +135,12 @@ func (e *LogEvent) Validate() (bool, string) {
 	return true, ""
 }
 
-// isValidLogTimestamp reports whether ts parses as RFC3339 (with or without
-// fractional seconds), a SQLite datetime ("2006-01-02 15:04:05"), or a
-// date-only value ("2006-01-02").
-func isValidLogTimestamp(ts string) bool {
-	if _, err := time.Parse(time.RFC3339Nano, ts); err == nil {
-		return true
-	}
-	if _, err := time.Parse(time.RFC3339, ts); err == nil {
-		return true
-	}
-	if _, err := time.Parse("2006-01-02 15:04:05", ts); err == nil {
-		return true
-	}
-	if _, err := time.Parse("2006-01-02", ts); err == nil {
-		return true
-	}
-	return false
-}
-
 // filterValidIPs returns only the entries that pass the shared plain-IP
 // validation, logging and skipping invalid values so a single malformed
 // entry cannot poison the peer_ips table. Agent interface addresses are
 // plain-IP-only (CIDR rejected), unlike CIDR-capable peer fields enforced
 // via ValidatePeerCIDR in the store. Callers must run validateAllIPs
-// first when the blueprint requires a 400 on invalid entries; this filter
+// first when invalid entries must fail the request with 400; this filter
 // remains as a best-effort backstop. Logged values are truncated to keep
 // logs bounded.
 func filterValidIPs(ips []string) []string {
@@ -202,6 +185,12 @@ const (
 	sseHubKey contextKey = "sse_hub"
 	logHubKey contextKey = "log_hub"
 	hostIDKey contextKey = "host_id"
+	// agentJTIKey, agentExpKey, and agentTokenKey carry the credential that
+	// authenticated an agent request so long-lived SSE streams can re-check it
+	// after the handshake.
+	agentJTIKey   contextKey = "agent_jti"
+	agentExpKey   contextKey = "agent_exp"
+	agentTokenKey contextKey = "agent_token"
 )
 
 func SSEHubFromContext(ctx context.Context) SSEBroadcaster {
@@ -277,6 +266,48 @@ func (h *Handler) AgentAuthMiddleware(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 
+		// Manual peers have no agent. Reject every agent endpoint for them
+		// even if a token was somehow minted (for example legacy imported
+		// peers with predictable credentials). A missing peer row is left to
+		// the handler so its existing 404 behavior is preserved; a real
+		// lookup failure fails closed.
+		if strings.HasPrefix(sub, "host-") {
+			hostname := strings.TrimPrefix(sub, "host-")
+			if hostname != "" {
+				_, isManual, lookupErr := h.PeerStore.GetPeerAuthStatusByHostname(r.Context(), hostname)
+				if lookupErr != nil {
+					if !errors.Is(lookupErr, sql.ErrNoRows) {
+						runiclog.Error("failed to check manual peer status", "error", lookupErr)
+						common.InternalError(w)
+						return
+					}
+				} else if isManual {
+					runiclog.Warn("rejected agent request for manual peer", "hostname", hostname)
+					common.RespondError(w, http.StatusUnauthorized, "unauthorized")
+					return
+				}
+
+				// Bind the presented JWT to the live peer row when a token is
+				// stored: a token minted for a peer generation that was deleted
+				// and re-created under the same hostname must not authenticate
+				// against the replacement. Rows without a stored token keep the
+				// legacy behavior and rely on the revocation list below.
+				_, storedToken, tokenErr := h.PeerStore.FindPeerByHostname(r.Context(), hostname)
+				if tokenErr != nil {
+					if !errors.Is(tokenErr, sql.ErrNoRows) {
+						runiclog.Error("failed to load live agent token", "error", tokenErr)
+						common.InternalError(w)
+						return
+					}
+				} else if storedToken.Valid && storedToken.String != "" &&
+					subtle.ConstantTimeCompare([]byte(tokenString), []byte(storedToken.String)) != 1 {
+					runiclog.Warn("rejected agent token that does not match the live peer row", "hostname", hostname)
+					common.RespondError(w, http.StatusUnauthorized, "unauthorized")
+					return
+				}
+			}
+		}
+
 		// Check token revocation via jti (unique token ID). Fail closed to match
 		// the convention in internal/auth/auth.go:IsRevoked and
 		// internal/api/logs/handlers.go:65: a missing jti, a missing store,
@@ -300,10 +331,60 @@ func (h *Handler) AgentAuthMiddleware(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 
-		// Use typed context key to prevent collisions
+		// Use typed context key to prevent collisions. The jti, expiry, and raw
+		// token are recorded so a long-lived agent stream can revalidate the
+		// credential on every event and keepalive tick.
+		var tokenExpiry time.Time
+		if exp, ok := claims["exp"].(float64); ok && exp > 0 {
+			tokenExpiry = time.Unix(int64(exp), 0)
+		}
 		ctx := context.WithValue(r.Context(), hostIDKey, sub)
+		ctx = context.WithValue(ctx, agentJTIKey, jti)
+		ctx = context.WithValue(ctx, agentExpKey, tokenExpiry)
+		ctx = context.WithValue(ctx, agentTokenKey, tokenString)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	}
+}
+
+// agentStreamStillValid re-checks an already-authenticated agent SSE stream's
+// credential: the JWT must not be expired or revoked, the peer row must still
+// exist, and (when the live row stores an agent token) it must match the token
+// presented at handshake. Used on each event and keepalive tick so deletion,
+// re-registration, or revocation closes the stream.
+func (h *Handler) agentStreamStillValid(ctx context.Context) bool {
+	hostID, _ := ctx.Value(hostIDKey).(string)
+	jti, _ := ctx.Value(agentJTIKey).(string)
+	rawToken, _ := ctx.Value(agentTokenKey).(string)
+	expiry, _ := ctx.Value(agentExpKey).(time.Time)
+	if hostID == "" || jti == "" || rawToken == "" {
+		return false
+	}
+	if !expiry.IsZero() && !expiry.After(time.Now()) {
+		return false
+	}
+	if h.TokenStore == nil || h.PeerStore == nil {
+		return false
+	}
+	revCtx, cancel := context.WithTimeout(ctx, constants.RevocationCheckTimeout)
+	revoked, err := h.TokenStore.IsTokenRevoked(revCtx, jti)
+	cancel()
+	if err != nil || revoked {
+		return false
+	}
+	hostname := strings.TrimPrefix(hostID, "host-")
+	if hostname == "" || hostname == hostID {
+		return true
+	}
+	_, storedToken, err := h.PeerStore.FindPeerByHostname(ctx, hostname)
+	if err != nil {
+		// A deleted peer (or a lookup failure) must fail closed.
+		return false
+	}
+	if storedToken.Valid && storedToken.String != "" &&
+		subtle.ConstantTimeCompare([]byte(rawToken), []byte(storedToken.String)) != 1 {
+		return false
+	}
+	return true
 }
 
 func (h *Handler) registerNewPeer(ctx context.Context, input *models.AgentRegisterRequest, w http.ResponseWriter) (int, string, string, string, error) {
@@ -391,7 +472,7 @@ const registrationTokenMaxLen = 128
 // respond with the same generic 401 used for unknown hostnames, closing the
 // existence oracle. No secret material is ever logged.
 func (h *Handler) authorizeReRegistration(ctx context.Context, r *http.Request, input *models.AgentRegisterRequest, existingID int, hostname string) (bool, string, error) {
-	if h.verifyBearerReRegistrationProof(ctx, r, hostname) {
+	if h.verifyBearerReRegistrationProof(ctx, r, hostname, existingID) {
 		return true, "bearer", nil
 	}
 	if input.AgentKey != "" {
@@ -451,11 +532,12 @@ func (h *Handler) peekRegistrationToken(ctx context.Context, token string) (bool
 }
 
 // verifyBearerReRegistrationProof checks the Authorization header for a
-// currently-valid agent JWT scoped to hostname. Expired, wrong-subject,
-// wrong-type, missing-jti, revoked, or unverifiable tokens are rejected so a
-// stolen expired token cannot be exchanged for a fresh one. Fail-closed: any
-// store error or missing store denies this method without blocking others.
-func (h *Handler) verifyBearerReRegistrationProof(ctx context.Context, r *http.Request, hostname string) bool {
+// currently-valid agent JWT scoped to hostname and bound to the live peer row.
+// Expired, wrong-subject, wrong-type, missing-jti, revoked, unverifiable, or
+// stale-generation tokens are rejected so a stolen or superseded token cannot
+// be exchanged for a fresh one. Fail-closed: any store error or missing store
+// denies this method without blocking others.
+func (h *Handler) verifyBearerReRegistrationProof(ctx context.Context, r *http.Request, hostname string, peerID int) bool {
 	tokenString := auth.ExtractBearerToken(r.Header.Get("Authorization"))
 	if tokenString == "" {
 		return false
@@ -485,6 +567,18 @@ func (h *Handler) verifyBearerReRegistrationProof(ctx context.Context, r *http.R
 	}
 	sub, ok := claims["sub"].(string)
 	if !ok || sub != fmt.Sprintf("host-%s", hostname) {
+		return false
+	}
+	// A token that verifies for this hostname is still insufficient if it
+	// belongs to a previous peer generation: deletion revokes its jti, and
+	// this live-row comparison also rejects a token that was never revoked
+	// but no longer matches the peer's stored credential.
+	peer, err := h.PeerStore.GetPeerByID(ctx, peerID)
+	if err != nil {
+		return false
+	}
+	if peer.AgentToken.Valid && peer.AgentToken.String != "" &&
+		subtle.ConstantTimeCompare([]byte(tokenString), []byte(peer.AgentToken.String)) != 1 {
 		return false
 	}
 	jti, ok := claims["jti"].(string)
@@ -644,7 +738,7 @@ func (h *Handler) RegisterAgent(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := runiccommon.WithHandlerTimeout(r.Context())
 	defer cancel()
 
-	existingID, _, err := h.PeerStore.FindPeerByHostname(ctx, input.Hostname)
+	existingID, isManual, err := h.PeerStore.GetPeerAuthStatusByHostname(ctx, input.Hostname)
 
 	if errors.Is(err, sql.ErrNoRows) {
 		_, agentToken, hmacKey, agentKey, err := h.registerNewPeer(ctx, &input, w)
@@ -692,6 +786,22 @@ func (h *Handler) RegisterAgent(w http.ResponseWriter, r *http.Request) {
 	} else if err != nil {
 		runiclog.Error("database error checking hostname error", "error", err)
 		common.InternalError(w)
+		return
+	}
+
+	// Manual peers have no agent, so no re-registration method may succeed
+	// for them: bearer, agent_key, HMAC proof, and registration token are
+	// all rejected. The rejection happens before the token claim below so a
+	// valid single-use registration token is not burned by the attempt. Use
+	// the same generic messages as the unknown-host path to avoid turning
+	// this guard into an existence oracle.
+	if isManual {
+		runiclog.Warn("rejected agent re-registration for manual peer", "hostname", input.Hostname, "peer_id", existingID)
+		if input.RegistrationToken == "" {
+			common.RespondError(w, http.StatusUnauthorized, "registration token required")
+		} else {
+			common.RespondError(w, http.StatusUnauthorized, "invalid registration token")
+		}
 		return
 	}
 
@@ -775,10 +885,11 @@ func (h *Handler) RegisterAgent(w http.ResponseWriter, r *http.Request) {
 		"hmac_key":               existingHMACKey,
 	}
 	// Bootstrap old fleet that never received an agent key: return the stored
-	// agent key only when authorized via HMAC proof or a fresh registration
-	// token, so a captured agent key alone cannot be exchanged for key
-	// disclosure and HMAC rotation can fall back to agent_key afterwards.
-	if method == "hmac_proof" || method == "registration_token" {
+	// agent key only for a fresh single-use registration token. The HMAC proof
+	// path deliberately omits agent_key — possessing the current HMAC key must
+	// not disclose the longer-lived agent key (an actor who obtained new HMAC
+	// material through rotation could otherwise mint agent tokens).
+	if method == "registration_token" {
 		if peer, lookupErr := h.PeerStore.GetPeerByID(ctx, existingID); lookupErr != nil {
 			runiclog.Error("failed to lookup stored agent key for re-registration bootstrap", "error", lookupErr, "peer_id", existingID)
 		} else if peer.AgentKey != "" {
@@ -999,11 +1110,31 @@ func (h *Handler) SubmitLogs(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
+		// Empty timestamps pass Validate but cannot be windowed, so normalize
+		// here and skip anything the canonical UTC storage form cannot
+		// represent, including values beyond the future skew bound.
+		normalizedTimestamp, tsErr := runiccommon.NormalizeFirewallTimestamp(ev.Timestamp, time.Now())
+		if tsErr != nil {
+			runiclog.Warn("skipping log event with invalid timestamp", "peer_id", serverID, "reason", runiccommon.TruncateString(tsErr.Error(), maxLoggedReasonLen))
+			skipped++
+			continue
+		}
+
+		// Live consumers receive time.Time, so parse the canonical storage form
+		// back into the instant it represents. A failure skips the event instead
+		// of broadcasting the zero time.
+		ts, parseErr := time.ParseInLocation(runiccommon.FirewallTimestampLayout, normalizedTimestamp, time.UTC)
+		if parseErr != nil {
+			runiclog.Warn("skipping log event with unparseable canonical timestamp", "peer_id", serverID, "reason", runiccommon.TruncateString(parseErr.Error(), maxLoggedReasonLen))
+			skipped++
+			continue
+		}
+
 		// Note: Logs DB schema uses different column names than main DB
 		err := h.DashboardStore.InsertFirewallLog(ctx, &store.FirewallLogEntry{
 			PeerID:       fmt.Sprintf("%d", serverID),
 			PeerHostname: peerHostname,
-			Timestamp:    ev.Timestamp,
+			Timestamp:    normalizedTimestamp,
 			EventType:    ev.Direction,
 			SrcIP:        ev.SrcIP,
 			DstIP:        ev.DstIP,
@@ -1021,11 +1152,13 @@ func (h *Handler) SubmitLogs(w http.ResponseWriter, r *http.Request) {
 		accepted++
 
 		event := models.LogEvent{
-			PeerID:   serverID,
-			Action:   ev.Action,
-			SrcIP:    ev.SrcIP,
-			DstIP:    ev.DstIP,
-			Protocol: ev.Protocol,
+			PeerID:       serverID,
+			PeerHostname: peerHostname,
+			Timestamp:    ts,
+			Action:       ev.Action,
+			SrcIP:        ev.SrcIP,
+			DstIP:        ev.DstIP,
+			Protocol:     ev.Protocol,
 		}
 		if hub := LogHubFromContext(r.Context()); hub != nil {
 			hub.Broadcast(&event)
@@ -1137,12 +1270,22 @@ func (h *Handler) MakeHandleSSEventsHandler(hub SSEBroadcaster) http.HandlerFunc
 				if !ok {
 					return
 				}
+				// Revalidate before every delivered event so a credential
+				// revoked after the handshake stops receiving agent events.
+				if !h.agentStreamStillValid(r.Context()) {
+					return
+				}
 				if _, err := fmt.Fprintf(w, "%s", msg); err != nil {
 					return
 				}
 				flusher.Flush()
 
 			case <-ticker.C:
+				// Revalidate on the keepalive tick too, closing streams that
+				// went stale while no events were flowing.
+				if !h.agentStreamStillValid(r.Context()) {
+					return
+				}
 				if _, err := fmt.Fprintf(w, ": keepalive\n\n"); err != nil {
 					return
 				}

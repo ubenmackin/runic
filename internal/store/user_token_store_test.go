@@ -394,3 +394,64 @@ func TestUserTokenStore_DeleteUserCascades(t *testing.T) {
 		t.Errorf("expected cascade to remove tokens, got %d", len(tokens))
 	}
 }
+
+// TestUserTokenStore_PasswordChangeRevokesTokens covers the PAT session epoch:
+// a token is stamped with the user's token_version at creation, and a password
+// change bumps that epoch, so the old token stops resolving while a token
+// created afterwards works.
+func TestUserTokenStore_PasswordChangeRevokesTokens(t *testing.T) {
+	ts, us, dbConn, cleanup := setupUserTokenStoreTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	userID, err := us.CreateUser(ctx, nil, "epoch_user", "old-password-hash", "", "editor")
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	user, err := us.GetUserByID(ctx, int(userID))
+	if err != nil {
+		t.Fatalf("GetUserByID: %v", err)
+	}
+
+	_, oldHash, oldPrefix, err := GeneratePAT()
+	if err != nil {
+		t.Fatalf("GeneratePAT: %v", err)
+	}
+	oldID, err := ts.CreateToken(ctx, int(userID), "before-change", oldHash, oldPrefix, nil)
+	if err != nil {
+		t.Fatalf("CreateToken: %v", err)
+	}
+
+	var storedVersion int
+	if err := dbConn.QueryRowContext(ctx,
+		"SELECT token_version FROM user_api_tokens WHERE id = ?", oldID).Scan(&storedVersion); err != nil {
+		t.Fatalf("select token_version: %v", err)
+	}
+	if storedVersion != user.TokenVersion {
+		t.Fatalf("stored token_version = %d, want the owner epoch %d", storedVersion, user.TokenVersion)
+	}
+	if _, err := ts.LookupByHash(ctx, oldHash); err != nil {
+		t.Fatalf("pre-change LookupByHash: %v", err)
+	}
+
+	// Changing the password bumps users.token_version in the same statement.
+	if err := us.UpdateUser(ctx, int(userID), UpdateUserFields{PasswordHash: "new-password-hash"}); err != nil {
+		t.Fatalf("UpdateUser password change: %v", err)
+	}
+
+	if _, err := ts.LookupByHash(ctx, oldHash); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("token issued before the password change still resolves (err = %v)", err)
+	}
+
+	// A token created after the change is bound to the new epoch and works.
+	_, newHash, newPrefix, err := GeneratePAT()
+	if err != nil {
+		t.Fatalf("GeneratePAT: %v", err)
+	}
+	if _, err := ts.CreateToken(ctx, int(userID), "after-change", newHash, newPrefix, nil); err != nil {
+		t.Fatalf("CreateToken after change: %v", err)
+	}
+	if _, err := ts.LookupByHash(ctx, newHash); err != nil {
+		t.Fatalf("post-change LookupByHash: %v", err)
+	}
+}

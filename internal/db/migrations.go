@@ -83,6 +83,13 @@ func migrateSchema(ctx context.Context, database *sql.DB) error {
 	if err := addColumnIfMissing(ctx, database, "users", "role", "TEXT NOT NULL DEFAULT 'viewer'"); err != nil {
 		return err
 	}
+	// Migration: Per-user session version. Bumped on password change so tokens
+	// minted under the previous credential epoch stop authenticating. Existing
+	// users start at version 1; tokens issued before this column existed carry
+	// no version claim and are treated as legacy (see internal/auth).
+	if err := addColumnIfMissing(ctx, database, "users", "token_version", "INTEGER NOT NULL DEFAULT 1"); err != nil {
+		return err
+	}
 
 	// Migration: Add token_type column to revoked_tokens
 	var hasRevokedTokensTable bool
@@ -568,6 +575,31 @@ func migrateSchema(ctx context.Context, database *sql.DB) error {
 			return fmt.Errorf("failed to create system_config table: %w", err)
 		}
 		log.Info("Migration: created system_config table")
+	}
+
+	// Migration: Session identity cutover. Tokens minted before sessions were
+	// bound to the immutable users.id carry no identity claim and are rejected
+	// by the auth middleware. Bump every existing user's version once as well
+	// so any code path that still compares only token_version also stops
+	// honoring pre-binding sessions. Databases created from the current schema
+	// seed this marker during createSchema and skip the cutover.
+	var hasSessionIdentityMigration bool
+	err = database.QueryRowContext(ctx, "SELECT COUNT(*) > 0 FROM system_config WHERE key = 'session_identity_migrated'").Scan(&hasSessionIdentityMigration)
+	if err != nil {
+		return fmt.Errorf("failed to check for session identity migration: %w", err)
+	}
+	if !hasSessionIdentityMigration {
+		log.Info("Migration: invalidating pre-identity user sessions")
+		if _, err := database.ExecContext(ctx, "UPDATE users SET token_version = token_version + 1"); err != nil {
+			return fmt.Errorf("failed to bump user token versions: %w", err)
+		}
+		// INSERT OR IGNORE lets concurrent startups converge on a single
+		// cutover; a duplicate bump only revokes sessions that are already
+		// invalid.
+		if _, err := database.ExecContext(ctx, "INSERT OR IGNORE INTO system_config (key, value) VALUES ('session_identity_migrated', '1')"); err != nil {
+			return fmt.Errorf("failed to mark session identity migration: %w", err)
+		}
+		log.Info("Migration: invalidated pre-identity user sessions")
 	}
 
 	// Migration: Add HMAC key rotation columns to peers table
@@ -1461,6 +1493,7 @@ SELECT id, ip_address, 1 FROM peers
 				expires_at DATETIME,
 				last_used_at DATETIME,
 				is_revoked INTEGER NOT NULL DEFAULT 0,
+				token_version INTEGER NOT NULL DEFAULT 0,
 				created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
 				FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
 			)
@@ -1481,6 +1514,14 @@ SELECT id, ip_address, 1 FROM peers
 			return fmt.Errorf("failed to create idx_user_api_tokens_prefix index: %w", err)
 		}
 		log.Info("Migration: created user_api_tokens table")
+	}
+
+	// Migration: Bind PATs to the user's session epoch. Tokens created before
+	// this column fail closed (the default 0 never equals a live positive
+	// users.token_version), so any PAT outstanding across a password change is
+	// rejected; tokens created afterwards are stamped with the live epoch.
+	if err := addColumnIfMissing(ctx, database, "user_api_tokens", "token_version", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
 	}
 
 	// Migration: Add 'agent_updated' to alert_rules CHECK constraint and seed

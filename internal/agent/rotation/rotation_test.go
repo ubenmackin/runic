@@ -115,6 +115,19 @@ func TestCheckAndRotate_RotationSuccess(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 
 		case "/api/v1/agent/confirm-rotation":
+			var body struct {
+				HostID        string `json:"host_id"`
+				RotationToken string `json:"rotation_token"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode confirm rotation body: %v", err)
+			}
+			if body.HostID != "host-test-peer" {
+				t.Errorf("confirm rotation host_id = %q, want host-test-peer", body.HostID)
+			}
+			if body.RotationToken != "test-rotation-token-abc123" {
+				t.Errorf("confirm rotation_token = %q, want the token returned by check-rotation", body.RotationToken)
+			}
 			w.WriteHeader(http.StatusOK)
 
 		default:
@@ -521,6 +534,19 @@ func TestCheckAndRotate_Concurrent(t *testing.T) {
 		case "/api/v1/agent/test-key":
 			w.WriteHeader(http.StatusOK)
 		case "/api/v1/agent/confirm-rotation":
+			var body struct {
+				HostID        string `json:"host_id"`
+				RotationToken string `json:"rotation_token"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode confirm rotation body: %v", err)
+			}
+			if body.HostID != "host-test-peer" {
+				t.Errorf("confirm rotation host_id = %q, want host-test-peer", body.HostID)
+			}
+			if body.RotationToken != "concurrent-token" {
+				t.Errorf("confirm rotation_token = %q, want the token returned by check-rotation", body.RotationToken)
+			}
 			w.WriteHeader(http.StatusOK)
 		default:
 			http.NotFound(w, r)

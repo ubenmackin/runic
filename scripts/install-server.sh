@@ -14,7 +14,10 @@
 #   --skip-build       Skip building, assume binaries already exist
 #   --non-interactive Run without prompts (use defaults)
 #   --control-plane   Specify control plane URL
-#   --jwt-secret      Specify JWT secret
+#   --jwt-secret-file Read the JWT signing key from a root-only file
+#
+# Secrets are never accepted on the command line: argv is visible through
+# ps(1) and /proc/<pid>/cmdline and is retained in shell history.
 #
 # =========================================================
 
@@ -41,6 +44,7 @@ SOURCE_DIR="/opt/runic/src"
 LOG_FILE="/var/log/runic-install.log"
 BINARY_NAME="runic-server"
 SERVICE_NAME="runic-server"
+SETUP_SECRET_HEADER="X-Runic-Setup-Secret"
 
 # Defaults
 DEFAULT_CONTROL_PLANE="localhost:60443"
@@ -54,6 +58,7 @@ SKIP_BUILD=false
 NON_INTERACTIVE=false
 PROVIDED_CONTROL_PLANE=""
 PROVIDED_JWT_SECRET=""
+PROVIDED_JWT_SECRET_FILE=""
 COMMIT_REF=""
 
 # Temporary directories for cleanup
@@ -223,6 +228,51 @@ generate_secret() {
     echo "$secret"
 }
 
+# read_secret_file reads a secret from a root-only file. Only the first line
+# is used (a trailing CR is stripped) and the file must be owned by root with
+# mode 600 or 400, so a local unprivileged user can never read the persisted
+# key. Diagnostics go to stderr (log ERROR) and never contaminate the value
+# written to stdout.
+read_secret_file() {
+    local path="$1"
+    local label="$2"
+    local mode owner secret
+
+    if [ ! -f "$path" ]; then
+        log ERROR "$label file not found: $path"
+        return 1
+    fi
+    if [ ! -r "$path" ]; then
+        log ERROR "$label file is not readable: $path"
+        return 1
+    fi
+
+    mode=$(stat -c '%a' "$path" 2>/dev/null) || { log ERROR "Failed to stat $label file: $path"; return 1; }
+    owner=$(stat -c '%u' "$path" 2>/dev/null) || { log ERROR "Failed to stat $label file: $path"; return 1; }
+
+    if [ "$owner" != "0" ]; then
+        log ERROR "$label file must be owned by root: $path"
+        return 1
+    fi
+    case "$mode" in
+        400|600)
+            ;;
+        *)
+            log ERROR "$label file must be mode 600 or 400 (run: chmod 600 $path)"
+            return 1
+            ;;
+    esac
+
+    IFS= read -r secret < "$path" || true
+    secret="${secret%$'\r'}"
+    if [ -z "$secret" ]; then
+        log ERROR "$label file is empty: $path"
+        return 1
+    fi
+
+    printf '%s' "$secret"
+}
+
 generate_self_signed_cert() {
     log_section "Generating TLS Certificate"
 
@@ -336,6 +386,13 @@ validate_runic_port() {
 # Storing Secrets in Database
 # ============================================================================
 
+# sql_literal escapes a value for a single-quoted SQL string. The secret is
+# fed to sqlite3 over stdin so it never appears in the process listing.
+sql_literal() {
+    local escaped=${1//\'/\'\'}
+    printf '%s' "$escaped"
+}
+
 generate_secrets() {
     log INFO "Generating secrets..."
     
@@ -402,17 +459,23 @@ store_secrets_in_db() {
     
     # Store jwt_secret in database
     log INFO "Storing jwt_secret in system_config..."
-    sqlite3 "$db_path" "INSERT OR REPLACE INTO system_config (key, value) VALUES ('jwt_secret', '$JWT_SECRET');" 2>> "$LOG_FILE" || {
+    if ! sqlite3 "$db_path" 2>> "$LOG_FILE" <<SQL
+INSERT OR REPLACE INTO system_config (key, value) VALUES ('jwt_secret', '$(sql_literal "$JWT_SECRET")');
+SQL
+    then
         log ERROR "Failed to store jwt_secret in system_config"
         exit 1
-    }
+    fi
     
     # Store agent_jwt_secret in database
     log INFO "Storing agent_jwt_secret in system_config..."
-    sqlite3 "$db_path" "INSERT OR REPLACE INTO system_config (key, value) VALUES ('agent_jwt_secret', '$AGENT_JWT_SECRET');" 2>> "$LOG_FILE" || {
+    if ! sqlite3 "$db_path" 2>> "$LOG_FILE" <<SQL
+INSERT OR REPLACE INTO system_config (key, value) VALUES ('agent_jwt_secret', '$(sql_literal "$AGENT_JWT_SECRET")');
+SQL
+    then
         log ERROR "Failed to store agent_jwt_secret in system_config"
         exit 1
-    }
+    fi
     
     log SUCCESS "Secrets stored in database successfully"
 }
@@ -478,9 +541,17 @@ parse_arguments() {
                 PROVIDED_CONTROL_PLANE="$2"
                 shift 2
                 ;;
-            --jwt-secret)
-                PROVIDED_JWT_SECRET="$2"
+            --jwt-secret-file)
+                PROVIDED_JWT_SECRET_FILE="$2"
+                if [ -z "$PROVIDED_JWT_SECRET_FILE" ]; then
+                    log ERROR "--jwt-secret-file requires a path"
+                    exit 1
+                fi
                 shift 2
+                ;;
+            --jwt-secret)
+                log ERROR "--jwt-secret is no longer supported; put the key in a root-only file and use --jwt-secret-file PATH"
+                exit 1
                 ;;
             --commit)
                 COMMIT_REF="$2"
@@ -511,9 +582,20 @@ Options:
   --skip-build           Skip building, assume binaries already exist
   --non-interactive      Run without prompts (use defaults)
   --control-plane URL    Control plane URL (default: localhost:60443)
-  --jwt-secret SECRET    JWT secret (auto-generated if not provided)
+  --jwt-secret-file PATH Read the JWT signing key from a root-only file
+                         (auto-generated if not provided)
   --commit SHA           Install from a specific git commit SHA (e.g., e94c2e3)
   -h, --help             Show this help message
+
+Secrets are never accepted on the command line. To supply a specific JWT
+signing key, write it to a root-only file without printing it to the
+terminal or shell history:
+
+  read -rs JWT_SECRET
+  printf '%s\n' "\$JWT_SECRET" | sudo tee /root/runic-jwt-secret >/dev/null
+  sudo chmod 600 /root/runic-jwt-secret
+  unset JWT_SECRET
+  sudo $0 --jwt-secret-file /root/runic-jwt-secret
 
 Examples:
   # Interactive installation
@@ -557,10 +639,10 @@ install_dependencies() {
 		curl -fsSL https://deb.nodesource.com/setup_20.x | bash -
 		apt-get install -y -qq nodejs >> "$LOG_FILE" 2>&1
 
-		# Install Go 1.25+ from official source
+		# Install Go 1.26.11 from official source
 		# Remove Ubuntu system golang-go package to avoid PATH conflicts
 		apt-get remove -y golang-go >> "$LOG_FILE" 2>&1
-		GO_VERSION="1.25.8"
+		GO_VERSION="1.26.11"
 		GO_TAR="go${GO_VERSION}.linux-amd64.tar.gz"
 		GO_URL="https://go.dev/dl/${GO_TAR}"
 		log INFO "Installing Go ${GO_VERSION} from official source..."
@@ -575,10 +657,10 @@ install_dependencies() {
 		export PATH=/usr/local/go/bin:$PATH
 		# Verify Go installation
 		go version || { log ERROR "Go installation failed"; exit 1; }
-		# Verify Go version is 1.25.x
+		# Verify Go version is 1.26.x
 		INSTALLED_GO_VERSION=$(go version | awk '{print $3}')
-		if [[ "$INSTALLED_GO_VERSION" != go1.25* ]]; then
-			log ERROR "Go version mismatch: expected go1.25.x, got $INSTALLED_GO_VERSION"
+		if [[ "$INSTALLED_GO_VERSION" != go1.26* ]]; then
+			log ERROR "Go version mismatch: expected go1.26.x, got $INSTALLED_GO_VERSION"
 			exit 1
 		fi
 		log INFO "Verified Go version: $INSTALLED_GO_VERSION"
@@ -600,8 +682,8 @@ install_dependencies() {
 			nodejs20 \
 			npm20 >> "$LOG_FILE" 2>&1
 
-		# Install Go 1.25+ from official source (same as Debian section)
-		GO_VERSION="1.25.8"
+		# Install Go 1.26.11 from official source (same as Debian section)
+		GO_VERSION="1.26.11"
 		GO_TAR="go${GO_VERSION}.linux-amd64.tar.gz"
 		GO_URL="https://go.dev/dl/${GO_TAR}"
 		log INFO "Installing Go ${GO_VERSION} from official source..."
@@ -677,6 +759,12 @@ setup_directories() {
     
     if ! mkdir -p "$DATA_DIR"; then
         log ERROR "Failed to create data directory: $DATA_DIR"
+        exit 1
+    fi
+    # The database stores plaintext JWT and agent signing keys; keep the
+    # directory owner-only instead of inheriting the installer's umask.
+    if ! chmod 700 "$DATA_DIR"; then
+        log ERROR "Failed to restrict data directory permissions: $DATA_DIR"
         exit 1
     fi
     
@@ -932,6 +1020,19 @@ create_system_user() {
     log SUCCESS "Ownership set to runic:runic"
 }
 
+# restrict_database_permissions forces the database and any WAL/SHM sidecars
+# to owner-only permissions. SQLite creates these files with the process umask,
+# which would otherwise leave plaintext signing keys readable by local users.
+restrict_database_permissions() {
+    local db_file
+    for db_file in "$@"; do
+        if [ -f "$db_file" ] && ! chmod 600 "$db_file"; then
+            log ERROR "Failed to restrict database permissions: $db_file"
+            exit 1
+        fi
+    done
+}
+
 initialize_database() {
     log_section "Initializing Database"
     
@@ -951,9 +1052,17 @@ initialize_database() {
                 log INFO "Recreating DATA_DIR: $DATA_DIR"
                 mkdir -p "$DATA_DIR"
                 chown runic:runic "$DATA_DIR" 2>/dev/null || true
+                chmod 700 "$DATA_DIR" || { log ERROR "Failed to restrict data directory permissions"; exit 1; }
             fi
         else
             log INFO "Using existing database"
+            restrict_database_permissions \
+                "$DATA_DIR/runic.db" \
+                "$DATA_DIR/runic.db-wal" \
+                "$DATA_DIR/runic.db-shm" \
+                "$LOGS_DB_PATH" \
+                "${LOGS_DB_PATH}-wal" \
+                "${LOGS_DB_PATH}-shm"
             return 0
         fi
     fi
@@ -1003,6 +1112,13 @@ initialize_database() {
             exit 1
         fi
         chown -f runic:runic "$DATA_DIR"/runic.db-* 2>/dev/null || true
+        restrict_database_permissions \
+            "$DATA_DIR/runic.db" \
+            "$DATA_DIR/runic.db-wal" \
+            "$DATA_DIR/runic.db-shm" \
+            "$LOGS_DB_PATH" \
+            "${LOGS_DB_PATH}-wal" \
+            "${LOGS_DB_PATH}-shm"
 	log SUCCESS "Database initialized at $DATA_DIR/runic.db"
 
 	# Store control plane port in system_config
@@ -1077,6 +1193,7 @@ Environment=RUNIC_PORT=$RUNIC_PORT
 Environment=RUNIC_DOWNLOADS_DIR=$INSTALL_DIR/downloads
 
 # Security hardening
+UMask=0077
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectHome=yes
@@ -1181,7 +1298,10 @@ show_status() {
 
     echo -e "${BOLD}Next Steps:${NC}"
     echo "  1. Access the web interface:  https://$CONTROL_PLANE_URL:$RUNIC_PORT"
-    echo "  2. Login with admin credentials"
+    echo "  2. First-run setup: retrieve the one-time secret from the server journal"
+    echo "       sudo journalctl -u $SERVICE_NAME --no-pager | grep -i 'setup secret'"
+    echo "     Complete setup from the server's loopback interface with the"
+    echo "     $SETUP_SECRET_HEADER header (see README)."
     echo "  3. Register your first firewall agent"
     echo ""
 
@@ -1251,7 +1371,14 @@ main() {
     # Pre-installation checks
     check_root
     detect_os
-    
+
+	# Load an operator-supplied signing key before any long-running install
+	# work. The key comes from a root-only file, never from argv, so it stays
+	# out of the process listing and shell history.
+	if [ -n "$PROVIDED_JWT_SECRET_FILE" ]; then
+		PROVIDED_JWT_SECRET=$(read_secret_file "$PROVIDED_JWT_SECRET_FILE" "JWT signing key") || exit 1
+	fi
+
     # Install dependencies
     install_dependencies
 

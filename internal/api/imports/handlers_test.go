@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/gorilla/mux"
@@ -16,8 +17,10 @@ import (
 
 	"runic/internal/api/common"
 	"runic/internal/api/events"
+	"runic/internal/change"
 	"runic/internal/importer"
 	"runic/internal/models"
+	"runic/internal/testutil"
 )
 
 // ---------------------------------------------------------------------------
@@ -795,6 +798,62 @@ func TestUpdateRule_InvalidStatus(t *testing.T) {
 	assert.Equal(t, "invalid status value", errResp["error"])
 }
 
+func TestImportPolicyNameRejectsControlCharacters(t *testing.T) {
+	cases := []struct {
+		name       string
+		policyName string
+	}{
+		{name: "newline directive injection", policyName: "legit\n-A INPUT -j ACCEPT"},
+		{name: "carriage return", policyName: "legit\r-A INPUT -j ACCEPT"},
+		{name: "null byte", policyName: "legit\x00name"},
+		{name: "tab", policyName: "legit\tname"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			called := false
+			store := &mockImportStore{
+				updateRuleFn: func(_ context.Context, _, _ int64, _, _, _, _ *string, _ *bool) error {
+					called = true
+					return nil
+				},
+			}
+			h := newHandler(store)
+
+			body, err := json.Marshal(map[string]string{"policy_name": tc.policyName})
+			require.NoError(t, err)
+			req := httptest.NewRequest(http.MethodPut, "/import-sessions/1/rules/10", bytes.NewReader(body))
+			req = mux.SetURLVars(req, map[string]string{"session_id": "1", "rule_id": "10"})
+			w := httptest.NewRecorder()
+			h.UpdateRule(w, req)
+
+			assert.Equal(t, http.StatusBadRequest, w.Code)
+			assert.False(t, called, "store must not persist a rejected policy name")
+		})
+	}
+
+	t.Run("valid policy name is accepted", func(t *testing.T) {
+		var capturedPolicyName *string
+		store := &mockImportStore{
+			updateRuleFn: func(_ context.Context, _, _ int64, _, policyName, _, _ *string, _ *bool) error {
+				capturedPolicyName = policyName
+				return nil
+			},
+		}
+		h := newHandler(store)
+
+		body := `{"policy_name":"Imported-INPUT-tcp-443-ACCEPT"}`
+		req := httptest.NewRequest(http.MethodPut, "/import-sessions/1/rules/10", bytes.NewBufferString(body))
+		req = mux.SetURLVars(req, map[string]string{"session_id": "1", "rule_id": "10"})
+		w := httptest.NewRecorder()
+		h.UpdateRule(w, req)
+
+		assert.Equal(t, http.StatusOK, w.Code)
+		require.NotNil(t, capturedPolicyName)
+		assert.Equal(t, "Imported-INPUT-tcp-443-ACCEPT", *capturedPolicyName)
+	})
+}
+
 func TestUpdateRule_StoreError(t *testing.T) {
 	store := &mockImportStore{
 		updateRuleFn: func(_ context.Context, _, _ int64, _, _, _, _ *string, _ *bool) error {
@@ -1070,4 +1129,99 @@ func TestRegisterRoutes_UsesSessionIDParam(t *testing.T) {
 	r.ServeHTTP(w, req)
 
 	assert.Equal(t, http.StatusOK, w.Code, "route should match and handler should succeed")
+}
+
+// ---------------------------------------------------------------------------
+// Multi-port / port-range import regression
+// ---------------------------------------------------------------------------
+
+// TestImportMultiPortPolicyNamesPassValidation parses and applies a backup
+// containing a multiport and a port-range rule. Auto-generated policy names
+// interpolate the destination port verbatim, so without sanitization a normal
+// "--dports 80,443" or "--dport 1000:2000" produced a name that failed the
+// apply-boundary ValidateName check and aborted the entire import.
+func TestImportMultiPortPolicyNamesPassValidation(t *testing.T) {
+	database, cleanup := testutil.SetupTestDB(t)
+	defer cleanup()
+	database.Exec("PRAGMA foreign_keys=OFF")
+
+	ctx := context.Background()
+	res, err := database.ExecContext(ctx,
+		"INSERT INTO peers (hostname, ip_address, agent_key, hmac_key) VALUES (?, ?, ?, ?)",
+		"importing-peer", "10.0.0.1", "import-key", "import-hmac")
+	require.NoError(t, err)
+	peerID, err := res.LastInsertId()
+	require.NoError(t, err)
+	_, err = database.ExecContext(ctx,
+		"INSERT INTO peer_ips (peer_id, ip_address, is_primary) VALUES (?, ?, 1)",
+		peerID, "10.0.0.1")
+	require.NoError(t, err)
+
+	backup := strings.Join([]string{
+		"*filter",
+		":INPUT ACCEPT [0:0]",
+		"-A INPUT -s 0.0.0.0/0 -p tcp -m multiport --dports 80,443 -j ACCEPT",
+		"-A INPUT -s 0.0.0.0/0 -p tcp --dport 1000:2000 -j DROP",
+		"COMMIT",
+	}, "\n")
+
+	session, err := importer.CreateSession(ctx, database, peerID, backup, "")
+	require.NoError(t, err)
+	require.NoError(t, importer.ParseSession(ctx, database, session.ID))
+
+	rows, err := database.QueryContext(ctx,
+		"SELECT policy_name FROM import_rules WHERE session_id = ? AND status = 'resolved' ORDER BY rule_order",
+		session.ID)
+	require.NoError(t, err)
+	defer rows.Close()
+
+	var names []string
+	for rows.Next() {
+		var name string
+		require.NoError(t, rows.Scan(&name))
+		names = append(names, name)
+	}
+	require.NoError(t, rows.Err())
+	require.NoError(t, rows.Close())
+	require.Len(t, names, 2, "both multi-port rules should resolve")
+
+	for _, name := range names {
+		require.NoError(t, common.ValidateName(name), "generated policy name %q must pass the apply boundary", name)
+		assert.NotContains(t, name, ",")
+		assert.NotContains(t, name, ":")
+	}
+	assert.Contains(t, names[0], "80-443")
+	assert.Contains(t, names[1], "1000-2000")
+
+	// Approving and applying the resolved rules must succeed end to end; the
+	// pre-fix generated names failed validation and rolled back the import.
+	_, err = database.ExecContext(ctx,
+		"UPDATE import_rules SET status = 'approved' WHERE session_id = ?", session.ID)
+	require.NoError(t, err)
+
+	changeWorker := change.NewChangeWorker(nil, database)
+	changeWorker.Stop()
+	result, err := importer.ApplySession(ctx, database, session.ID, changeWorker)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	assert.Equal(t, 2, result.PoliciesCreated)
+
+	for _, name := range names {
+		var count int
+		require.NoError(t, database.QueryRowContext(ctx,
+			"SELECT COUNT(*) FROM policies WHERE name = ?", name).Scan(&count))
+		assert.Equal(t, 1, count, "policy %q should be created by the import", name)
+	}
+
+	// The parser stages services with source_ports and direction_hint left
+	// NULL; applying must map those NULLs to an empty value and the inbound
+	// default instead of aborting on a scan error.
+	require.Equal(t, 2, result.ServicesCreated, "both imported services should be created")
+	for _, serviceName := range []string{"imported-tcp-80,443", "imported-tcp-1000:2000"} {
+		var sourcePorts, directionHint string
+		require.NoError(t, database.QueryRowContext(ctx,
+			"SELECT source_ports, direction_hint FROM services WHERE name = ?", serviceName).Scan(&sourcePorts, &directionHint))
+		assert.Empty(t, sourcePorts, "NULL staging source_ports must apply as an empty value")
+		assert.Equal(t, "inbound", directionHint, "NULL staging direction_hint must apply as the inbound default")
+	}
 }

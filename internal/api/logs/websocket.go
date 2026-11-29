@@ -3,13 +3,11 @@ package logs
 import (
 	"context"
 	"encoding/json"
-	"net"
-	"net/http"
-	"net/url"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"runic/internal/api/common"
 	"runic/internal/common/constants"
 	runiclog "runic/internal/common/log"
 	"runic/internal/models"
@@ -20,21 +18,11 @@ import (
 var upgrader = websocket.Upgrader{
 	ReadBufferSize:  1024,
 	WriteBufferSize: 1024,
-	CheckOrigin: func(r *http.Request) bool {
-		origin := r.Header.Get("Origin")
-		if origin == "" {
-			return true
-		}
-		originURL, err := url.Parse(origin)
-		if err != nil {
-			return false
-		}
-		requestHost := r.Host
-		if h, _, err := net.SplitHostPort(requestHost); err == nil {
-			requestHost = h
-		}
-		return originURL.Hostname() == requestHost || originURL.Host == r.Host // Also allow exact match for compatibility
-	},
+	// WebSocket handshakes bypass CORS and SameSite still attaches the
+	// host-only session cookie across sibling subdomains and ports, so the
+	// page origin must match the request's scheme+host+port. A missing
+	// Origin is a non-browser client and remains allowed.
+	CheckOrigin: common.SameOriginRequest,
 }
 
 // Hub streams log events to WebSocket clients with a slow-consumer policy:
@@ -65,8 +53,24 @@ type Client struct {
 	filter       LogFilter
 	filterPeerID int // -1 means no filter; parsed once from filter.PeerID at construction
 
+	// revalidate re-checks the credential that opened the stream against live
+	// session state. A nil revalidate means the stream has no bound credential
+	// (tests construct clients directly) and is treated as authorized.
+	revalidate func(context.Context) bool
+	// authMu serializes the cached revalidation result between the event
+	// fan-out path and the write pump's keepalive tick.
+	authMu        sync.Mutex
+	authCheckedAt time.Time
+	authValid     bool
+
 	closeSendOnce sync.Once // ensures client.send is closed exactly once
 }
+
+// streamRevalidationInterval bounds how often an open stream re-checks its
+// credential against the database. Every delivered event and every write-pump
+// tick calls stillAuthorized, which only performs the database check once per
+// interval so a high log rate cannot turn into one lookup per event.
+var streamRevalidationInterval = 5 * time.Second
 
 type LogFilter struct {
 	PeerID  string
@@ -118,6 +122,10 @@ func (h *Hub) Run(ctx context.Context) {
 			}
 			h.mu.RUnlock()
 			for _, client := range clients {
+				if !client.stillAuthorized(ctx) {
+					h.evict(client)
+					continue
+				}
 				if !h.sendToClient(client, message) {
 					if h.dropped.Add(1)%100 == 1 {
 						runiclog.Warn("dropping log event for slow client",
@@ -155,6 +163,10 @@ func (h *Hub) Broadcast(event *models.LogEvent) {
 		if !client.matchesFilter(event) {
 			continue
 		}
+		if !client.stillAuthorized(context.Background()) {
+			h.evict(client)
+			continue
+		}
 		if !h.sendToClient(client, data) {
 			if h.dropped.Add(1)%100 == 1 { // 1% sample to avoid log storms
 				runiclog.Warn("dropping log event for slow client",
@@ -162,6 +174,24 @@ func (h *Hub) Broadcast(event *models.LogEvent) {
 			}
 		}
 	}
+}
+
+// stillAuthorized reports whether the stream's credential is still valid. The
+// result is cached for streamRevalidationInterval so the per-event fan-out
+// does not issue a database lookup for every log line. A failed check is
+// cached too; the caller evicts the client on the first failure.
+func (c *Client) stillAuthorized(ctx context.Context) bool {
+	if c.revalidate == nil {
+		return true
+	}
+	c.authMu.Lock()
+	defer c.authMu.Unlock()
+	if !c.authCheckedAt.IsZero() && time.Since(c.authCheckedAt) < streamRevalidationInterval {
+		return c.authValid
+	}
+	c.authValid = c.revalidate(ctx)
+	c.authCheckedAt = time.Now()
+	return c.authValid
 }
 
 // sendToClient performs a non-blocking send to a single client, serialized
@@ -287,6 +317,11 @@ func (c *Client) writePump() {
 				return
 			}
 		case <-ticker.C:
+			// Revalidate before each keepalive so a stream whose session was
+			// revoked while no events were flowing still closes promptly.
+			if !c.stillAuthorized(context.Background()) {
+				return
+			}
 			if err := c.conn.SetWriteDeadline(time.Now().Add(10 * time.Second)); err != nil {
 				runiclog.Warn("err", "err", err)
 			}

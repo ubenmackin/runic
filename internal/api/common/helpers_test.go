@@ -1,6 +1,7 @@
 package common
 
 import (
+	"crypto/tls"
 	"encoding/json"
 	"math"
 	"net/http"
@@ -485,6 +486,11 @@ func TestRemoteAddrIP(t *testing.T) {
 			remoteAddr: "192.0.2.5",
 			want:       "192.0.2.5",
 		},
+		{
+			name:       "oversized value is capped",
+			remoteAddr: strings.Repeat("z", 1<<20),
+			want:       strings.Repeat("z", maxClientIPLen),
+		},
 	}
 
 	for _, tt := range tests {
@@ -499,6 +505,71 @@ func TestRemoteAddrIP(t *testing.T) {
 			}
 			if got := RemoteAddrIP(r); got != tt.want {
 				t.Errorf("RemoteAddrIP() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestGetClientIP_CapsOversizedHeader(t *testing.T) {
+	oversized := strings.Repeat("q", 1<<20)
+	r := httptest.NewRequest("GET", "/test", nil)
+	r.RemoteAddr = "10.0.0.1:12345"
+	r.Header.Set("X-Forwarded-For", oversized)
+
+	got := GetClientIP(r)
+	if len(got) > maxClientIPLen {
+		t.Fatalf("GetClientIP length = %d, want <= %d", len(got), maxClientIPLen)
+	}
+
+	r.Header.Del("X-Forwarded-For")
+	r.Header.Set("X-Real-IP", oversized)
+	got = GetClientIP(r)
+	if len(got) > maxClientIPLen {
+		t.Fatalf("GetClientIP (X-Real-IP) length = %d, want <= %d", len(got), maxClientIPLen)
+	}
+}
+
+func TestSameOriginRequest(t *testing.T) {
+	tests := []struct {
+		name   string
+		host   string
+		origin string
+		refer  string
+		https  bool
+		want   bool
+	}{
+		{name: "no origin or referer is allowed", host: "runic.example", want: true},
+		{name: "same origin", host: "runic.example", origin: "https://runic.example", https: true, want: true},
+		{name: "same origin with port", host: "runic.example:60443", origin: "https://runic.example:60443", https: true, want: true},
+		{name: "default https port normalized", host: "runic.example", origin: "https://runic.example:443", https: true, want: true},
+		{name: "http origin on http listener", host: "runic.example", origin: "http://runic.example", want: true},
+		{name: "cross-scheme http origin rejected for https instance", host: "runic.example", origin: "http://runic.example", https: true, want: false},
+		{name: "cross-scheme https origin rejected for http instance", host: "runic.example", origin: "https://runic.example", want: false},
+		{name: "foreign origin", host: "runic.example", origin: "https://evil.example", https: true, want: false},
+		{name: "same-site sibling subdomain rejected", host: "runic.home.lan:60443", origin: "https://evil.home.lan:60443", https: true, want: false},
+		{name: "foreign origin same host different port", host: "runic.example:60443", origin: "https://runic.example:8443", https: true, want: false},
+		{name: "opaque null origin", host: "runic.example", origin: "null", want: false},
+		{name: "origin without a scheme is rejected", host: "runic.example", origin: "runic.example", want: false},
+		{name: "foreign referer when origin absent", host: "runic.example", refer: "https://evil.example/x", https: true, want: false},
+		{name: "same-origin referer when origin absent", host: "runic.example", refer: "https://runic.example/x", https: true, want: true},
+		{name: "cross-scheme referer rejected for https instance", host: "runic.example", refer: "http://runic.example/x", https: true, want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := httptest.NewRequest("POST", "/api/v1/auth/login", nil)
+			if tt.https {
+				r.TLS = &tls.ConnectionState{}
+			}
+			r.Host = tt.host
+			if tt.origin != "" {
+				r.Header.Set("Origin", tt.origin)
+			}
+			if tt.refer != "" {
+				r.Header.Set("Referer", tt.refer)
+			}
+			if got := SameOriginRequest(r); got != tt.want {
+				t.Errorf("SameOriginRequest() = %v, want %v", got, tt.want)
 			}
 		})
 	}

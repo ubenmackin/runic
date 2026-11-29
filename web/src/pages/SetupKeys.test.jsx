@@ -402,6 +402,37 @@ describe('SetupKeys Page', () => {
     })
   })
 
+  test('generated token help text keeps the token off the command line', async () => {
+    const user = userEvent.setup()
+    apiClient.api.post.mockResolvedValueOnce({ full_token: 'new-token-123', description: 'Test token' })
+
+    renderWithProviders(<SetupKeys />)
+    await waitFor(() => {
+      expect(getRegistrationTokensTab()).toBeTruthy()
+    })
+    await user.click(getRegistrationTokensTab())
+    await waitFor(() => {
+      expect(screen.getByText('Generate Token')).toBeInTheDocument()
+    })
+    await user.click(screen.getByText('Generate Token'))
+    await waitFor(() => {
+      expect(screen.getByText('Generate Registration Token')).toBeInTheDocument()
+    })
+
+    const generateButtons = screen.getAllByRole('button').filter(b => b.textContent.trim() === 'Generate')
+    await user.click(generateButtons[generateButtons.length - 1])
+
+    await waitFor(() => {
+      expect(screen.getByText('Registration Token Generated')).toBeInTheDocument()
+    })
+
+    const help = screen.getByText(/read -rs RUNIC_REGISTRATION_TOKEN/)
+    expect(help.textContent).toContain('export RUNIC_REGISTRATION_TOKEN')
+    expect(help.textContent).toContain('sudo -E ./install-agent.sh <url>')
+    expect(help.textContent).not.toContain('new-token-123')
+    expect(screen.queryByText(/<url> <token>/)).not.toBeInTheDocument()
+  })
+
   test('shows rotate confirmation for single peer', async () => {
     const user = userEvent.setup()
     renderWithProviders(<SetupKeys />)
