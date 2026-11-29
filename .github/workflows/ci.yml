@@ -136,7 +136,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.27.4'
+          go-version: '1.26.11'
           cache: true
           cache-dependency-path: go.sum
       
@@ -170,12 +170,13 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.27.4'
+          go-version: '1.26.11'
           cache: false # Lint action has its own cache logic
 
       - name: Run golangci-lint
         uses: golangci/golangci-lint-action@v7
         with:
-          # v2.13.0 is the first golangci-lint release built with Go 1.27; older
-          # binaries reject modules whose go directive targets 1.27.
-          version: v2.13.2
+          # v2.11.4 prebuilt binaries are built with Go 1.26 and read this module's
+          # export data; check `go version -m` before bumping the version.
+          install-mode: binary
+          version: v2.11.4
